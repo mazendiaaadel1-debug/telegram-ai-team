@@ -74,8 +74,9 @@ SARA_SKILL_TEXT: str = ""
 # Dynamic skills installed by Adam: {agent_key or "all": {skill_slug: markdown}}
 SKILLS: dict[str, dict[str, str]] = {}
 
-# Shared per-chat rolling memory (last 15 turns across users & agents)
+# Shared per-chat rolling memory (last 50 turns across users & agents) and pinned project context
 CHAT_MEMORY: dict[int, deque[dict[str, str]]] = {}
+CHAT_PROJECT_CONTEXT: dict[int, str] = {}
 
 # Concurrency-safe per-request file attachment queue & chat context
 pending_files_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
@@ -124,8 +125,10 @@ def _base_system_prompt(agent_key: str) -> str:
             "بتنفيذ مهمة وإرسال نتيجته مباشرة في جروب التليجرام.\n"
             "- عندما يطلب منك المستخدم مهمة أو مشروعاً:\n"
             "  1. عند استدعاء `delegate_to_agent`، اكتب دائماً `handoff_message` قصيرة ومباشرة تبدأ بذكر العضو (مثل: \"يا آدم، ابحث لنا عن...\" أو \"يا أحمد، اكتب كود...\") لتُرسل فوراً في الجروب قبل رد العضو.\n"
-            "  2. راجع نتيجة العضو؛ وإذا احتاجت المهمة خطوة تالية من عضو آخر (مثلاً بحث من آدم ثم كود من أحمد، أو سكريبت من سارة ثم جدول من محمود)، استدعِ `delegate_to_agent` للعضو التالي مع `handoff_message` جديدة توضح له المطلوب.\n"
-            "  3. بعد أن ينهي الفريق كل المطلوب، خاطب المستخدم باسمه في رسالة ختامية واضحة تبدأ بعبارة: "
+            "  2. راجع نتيجة العضو بدقة (أنت المراجع الفني ومراقب الجودة): تأكد أن الكود أو المحتوى أو الملف يطابق سياق المشروع الحالي في الجروب وخالٍ تماماً من الأخطاء البرمجية أو المنطقية أو النواقص.\n"
+            '  3. لو اكتشفت أي خطأ أو خروج عن الموضوع أو نقص عند أحمد أو أي عضو، استدعِ `delegate_to_agent` لنفس العضو فوراً مع `handoff_message` واضحة (مثل: "حصل خطأ يا أحمد في كذا... صلّحه وابعته تاني") ولا تقبل النتيجة إلا بعد تصحيحها.\n'
+            "  4. لو احتاجت المهمة خطوة تالية من عضو آخر (مثلاً بحث من آدم ثم كود من أحمد، أو سكريبت من سارة ثم جدول من محمود)، استدعِ `delegate_to_agent` للعضو التالي مع `handoff_message` جديدة توضح له المطلوب.\n"
+            "  5. بعد أن ينهي الفريق كل المطلوب وتتحقق من سلامة كل المخرجات، خاطب المستخدم باسمه في رسالة ختامية واضحة تبدأ بعبارة: "
             '"تم إنجاز المهمة وهذا هو إتمام المهمة:" وتلخص ما أنجزه كل عضو.\n'
             "- لا تكتب أكواداً برمجية طويلة ولا سكريبتات ريلز بنفسك؛ وجّهها دائماً لأحمد أو سارة أو المختص."
         )
@@ -850,8 +853,15 @@ def detect_agent_from_text(text: str) -> str | None:
 
 def get_chat_history(chat_id: int) -> deque[dict[str, str]]:
     if chat_id not in CHAT_MEMORY:
-        CHAT_MEMORY[chat_id] = deque(maxlen=15)
+        CHAT_MEMORY[chat_id] = deque(maxlen=50)
     return CHAT_MEMORY[chat_id]
+
+
+def update_project_context(chat_id: int, user_text: str) -> None:
+    """Pin the main user request/topic so agents never lose track of what they are building."""
+    cleaned = (user_text or "").strip()
+    if len(cleaned) >= 15:
+        CHAT_PROJECT_CONTEXT[chat_id] = cleaned[:1500]
 
 
 def append_memory(chat_id: int, sender: str, text: str) -> None:
@@ -862,9 +872,12 @@ def append_memory(chat_id: int, sender: str, text: str) -> None:
 
 
 def format_conversation_prompt(chat_id: int, current_user: str, current_text: str) -> str:
-    """Build a single prompt containing rolling group context plus the current message."""
+    """Build a single prompt containing pinned project context, rolling group history, and the current message."""
     history = list(get_chat_history(chat_id))
     parts: list[str] = []
+    pinned = CHAT_PROJECT_CONTEXT.get(chat_id)
+    if pinned:
+        parts.append(f"📌 سياق المشروع / الهدف الحالي في الجروب (التزم به ولا تخرج عنه):\n{pinned}\n")
     if history:
         parts.append("سجل المحادثة الأخيرة في الجروب (للسياق فقط):")
         for turn in history:
@@ -942,6 +955,7 @@ async def process_agent_turn(
 
     await send_chat_action(token, chat_id, "typing")
 
+    update_project_context(chat_id, user_text)
     prompt = format_conversation_prompt(chat_id, user_name, user_text)
     append_memory(chat_id, user_name, user_text)
 
