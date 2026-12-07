@@ -56,6 +56,10 @@ GOOGLE_SCOPES = [
 # Remote MCP servers (JSON list: [{"name": "...", "url": "https://..."}])
 MCP_SERVERS_JSON = os.getenv("MCP_SERVERS_JSON", "").strip()
 
+# Facebook Page (Meta Graph API)
+FB_PAGE_ACCESS_TOKEN = os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip()
+FB_PAGE_ID = os.getenv("FB_PAGE_ID", "").strip()
+
 # Skills are stored on a dedicated git branch so saving one never redeploys the app.
 GITHUB_REPO = os.getenv("GITHUB_REPO", "mazendiaaadel1-debug/telegram-ai-team").strip()
 SKILLS_BRANCH = "skills"
@@ -911,6 +915,89 @@ def call_mcp_tool(server_url: str, tool_name: str, arguments_json: str = "{}") -
         return f"فشل تشغيل الأداة '{tool_name}' على MCP ({server_url}): {exc}"
 
 
+def fb_get_page_posts(limit: int = 5) -> str:
+    """Fetch recent posts and engagement counts from the connected Facebook Page."""
+    if not (FB_PAGE_ACCESS_TOKEN and FB_PAGE_ID):
+        return "بيانات صفحة فيسبوك غير مضبوطة (FB_PAGE_ACCESS_TOKEN / FB_PAGE_ID)."
+    url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/posts"
+    params = {
+        "fields": "id,message,created_time,shares,likes.summary(true),comments.summary(true)",
+        "limit": max(1, min(limit, 20)),
+        "access_token": FB_PAGE_ACCESS_TOKEN,
+    }
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, params=params)
+            data = resp.json()
+        if resp.status_code != 200:
+            return f"خطأ من فيسبوك: {data.get('error', {}).get('message', resp.text)}"
+        posts = data.get("data", [])
+        if not posts:
+            return "لا توجد منشورات على الصفحة."
+        lines = []
+        for p in posts:
+            likes = p.get("likes", {}).get("summary", {}).get("total_count", 0)
+            comments = p.get("comments", {}).get("summary", {}).get("total_count", 0)
+            shares = p.get("shares", {}).get("count", 0)
+            msg = (p.get("message") or "(بدون نص)")[:120].replace("\n", " ")
+            lines.append(f"- ID: {p['id']} | {p.get('created_time', '')}\n  النص: {msg}\n  👍 {likes} | 💬 {comments} | 🔁 {shares}")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"فشل جلب منشورات فيسبوك: {exc}"
+
+
+def fb_get_post_comments(post_id: str, limit: int = 10) -> str:
+    """Fetch comments on a specific Facebook Page post."""
+    if not FB_PAGE_ACCESS_TOKEN:
+        return "FB_PAGE_ACCESS_TOKEN غير مضبوط."
+    url = f"https://graph.facebook.com/v21.0/{post_id}/comments"
+    params = {"fields": "id,from,message,created_time", "limit": max(1, min(limit, 25)), "access_token": FB_PAGE_ACCESS_TOKEN}
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, params=params)
+            data = resp.json()
+        if resp.status_code != 200:
+            return f"خطأ من فيسبوك: {data.get('error', {}).get('message', resp.text)}"
+        comments = data.get("data", [])
+        if not comments:
+            return "لا توجد تعليقات على هذا المنشور."
+        return "\n".join(f"- [{c['id']}] {c.get('from', {}).get('name', 'مستخدم')}: {c.get('message', '')}" for c in comments)
+    except Exception as exc:
+        return f"فشل جلب التعليقات: {exc}"
+
+
+def fb_reply_to_comment(comment_id: str, message: str) -> str:
+    """Reply to a specific comment on the Facebook Page."""
+    if not FB_PAGE_ACCESS_TOKEN:
+        return "FB_PAGE_ACCESS_TOKEN غير مضبوط."
+    url = f"https://graph.facebook.com/v21.0/{comment_id}/comments"
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, data={"message": message, "access_token": FB_PAGE_ACCESS_TOKEN})
+            data = resp.json()
+        if resp.status_code != 200:
+            return f"خطأ من فيسبوك: {data.get('error', {}).get('message', resp.text)}"
+        return f"تم الرد على التعليق بنجاح (ID: {data.get('id')})."
+    except Exception as exc:
+        return f"فشل الرد على التعليق: {exc}"
+
+
+def fb_create_post(message: str) -> str:
+    """Publish a new text post on the connected Facebook Page."""
+    if not (FB_PAGE_ACCESS_TOKEN and FB_PAGE_ID):
+        return "بيانات صفحة فيسبوك غير مضبوطة."
+    url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/feed"
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, data={"message": message, "access_token": FB_PAGE_ACCESS_TOKEN})
+            data = resp.json()
+        if resp.status_code != 200:
+            return f"خطأ من فيسبوك: {data.get('error', {}).get('message', resp.text)}"
+        return f"تم نشر البوست على صفحة فيسبوك بنجاح (ID: {data.get('id')})."
+    except Exception as exc:
+        return f"فشل نشر البوست: {exc}"
+
+
 AGENT_TOOLS: dict[str, list[Any]] = {
     "omar": [
         delegate_to_agent,
@@ -924,6 +1011,10 @@ AGENT_TOOLS: dict[str, list[Any]] = {
         list_mcp_servers,
         list_mcp_tools,
         call_mcp_tool,
+        fb_get_page_posts,
+        fb_get_post_comments,
+        fb_reply_to_comment,
+        fb_create_post,
     ],
     "sara": [],
     "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill],
