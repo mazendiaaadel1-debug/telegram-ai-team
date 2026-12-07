@@ -1,18 +1,26 @@
 import asyncio
+import base64
 import contextvars
 import io
+import json
 import logging
 import os
 import re
 from collections import deque
+from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 from google import genai
 from google.genai import types
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -32,6 +40,21 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 GEMINI_MODEL = "gemini-2.5-flash"
+
+# Google OAuth 2.0 (Gmail, Calendar, Docs, Sheets)
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "").strip()
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive.file",
+]
+
+# Remote MCP servers (JSON list: [{"name": "...", "url": "https://..."}])
+MCP_SERVERS_JSON = os.getenv("MCP_SERVERS_JSON", "").strip()
 
 # Skills are stored on a dedicated git branch so saving one never redeploys the app.
 GITHUB_REPO = os.getenv("GITHUB_REPO", "mazendiaaadel1-debug/telegram-ai-team").strip()
@@ -77,6 +100,7 @@ SKILLS: dict[str, dict[str, str]] = {}
 # Shared per-chat rolling memory (last 50 turns across users & agents) and pinned project context
 CHAT_MEMORY: dict[int, deque[dict[str, str]]] = {}
 CHAT_PROJECT_CONTEXT: dict[int, str] = {}
+LAST_EXCEL_BY_CHAT: dict[int, dict[str, Any]] = {}
 
 # Concurrency-safe per-request file attachment queue & chat context
 pending_files_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
@@ -388,6 +412,9 @@ def create_excel_file(
     wb.save(buffer)
     data = buffer.getvalue()
     _queue_file(safe_name, data, caption)
+    ctx = current_chat_ctx_var.get()
+    if ctx and "chat_id" in ctx:
+        LAST_EXCEL_BY_CHAT[ctx["chat_id"]] = {"filename": safe_name, "data": data}
     logger.info("Queued Excel file '%s' (%d bytes, %d rows).", safe_name, len(data), len(rows or []))
     return (
         f"Excel file '{safe_name}' (sheet '{clean_sheet}', {len(rows or [])} rows) "
@@ -696,8 +723,157 @@ def delegate_to_agent(agent_key: str, task: str, handoff_message: str = "") -> s
         pending_files_var.reset(prev_files_token)
 
 
+def _get_google_credentials() -> Credentials | None:
+    """Build Google OAuth credentials from environment / runtime refresh token."""
+    if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN):
+        return None
+    return Credentials(
+        token=None,
+        refresh_token=GOOGLE_REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=GOOGLE_CLIENT_ID,
+        client_secret=GOOGLE_CLIENT_SECRET,
+        scopes=GOOGLE_SCOPES,
+    )
+
+
+def google_auth_link() -> str:
+    """Return the Google OAuth login URL so the user can grant Omar access to Gmail, Calendar, Docs, and Sheets."""
+    if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
+        return "Google OAuth غير مُعدّ بعد: أضف GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET في متغيرات البيئة على Railway."
+    base = RENDER_EXTERNAL_URL or "http://localhost:8000"
+    return f"افتح هذا الرابط لتسجيل الدخول ومنح الصلاحيات لعمر:\n{base}/auth/google"
+
+
+def gmail_list_messages(query: str = "", max_results: int = 5) -> str:
+    """List recent Gmail messages matching an optional search query."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    res = service.users().messages().list(userId="me", q=query, maxResults=max(1, min(max_results, 15))).execute()
+    msgs = res.get("messages", [])
+    if not msgs:
+        return "لا توجد رسائل مطابقة في Gmail."
+    lines = []
+    for m in msgs:
+        detail = service.users().messages().get(userId="me", id=m["id"], format="metadata", metadataHeaders=["From", "Subject", "Date"]).execute()
+        headers = {h["name"]: h["value"] for h in detail.get("payload", {}).get("headers", [])}
+        lines.append(f"- [{headers.get('Date', '')}] من: {headers.get('From', '')} | الموضوع: {headers.get('Subject', '(بدون موضوع)')} (ID: {m['id']})")
+    return "\n".join(lines)
+
+
+def gmail_send_email(to: str, subject: str, body: str) -> str:
+    """Send an email via Gmail."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    msg = MIMEText(body, _charset="utf-8")
+    msg["to"] = to
+    msg["subject"] = subject
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+    sent = service.users().messages().send(userId="me", body={"raw": raw}).execute()
+    return f"تم إرسال الإيميل بنجاح إلى {to} (ID: {sent.get('id')})."
+
+
+def calendar_list_events(max_results: int = 10) -> str:
+    """List upcoming events from Google Calendar."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+    res = service.events().list(calendarId="primary", maxResults=max(1, min(max_results, 20)), singleEvents=True, orderBy="startTime").execute()
+    events = res.get("items", [])
+    if not events:
+        return "لا توجد مواعيد قادمة في Google Calendar."
+    lines = []
+    for ev in events:
+        start = ev.get("start", {}).get("dateTime") or ev.get("start", {}).get("date") or ""
+        lines.append(f"- {start}: {ev.get('summary', '(بدون عنوان)')} (ID: {ev.get('id')})")
+    return "\n".join(lines)
+
+
+def calendar_create_event(summary: str, start_iso: str, end_iso: str, description: str = "") -> str:
+    """Create a new event in Google Calendar (ISO 8601 format, e.g. 2026-12-08T14:00:00+02:00)."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+    event = {
+        "summary": summary,
+        "description": description,
+        "start": {"dateTime": start_iso},
+        "end": {"dateTime": end_iso},
+    }
+    created = service.events().insert(calendarId="primary", body=event).execute()
+    return f"تمت إضافة الموعد '{summary}' بنجاح: {created.get('htmlLink')}"
+
+
+def docs_create_document(title: str, content: str) -> str:
+    """Create a new Google Doc with the given title and text content, and return its link."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    docs_service = build("docs", "v1", credentials=creds, cache_discovery=False)
+    doc = docs_service.documents().create(body={"title": title}).execute()
+    doc_id = doc["documentId"]
+    if content:
+        docs_service.documents().batchUpdate(
+            documentId=doc_id,
+            body={"requests": [{"insertText": {"location": {"index": 1}, "text": content}}]},
+        ).execute()
+    return f"تم إنشاء مستند Google Docs '{title}': https://docs.google.com/document/d/{doc_id}/edit"
+
+
+def sheets_upload_last_excel(title: str = "") -> str:
+    """Upload the latest Excel (.xlsx) file created in this chat to Google Sheets and return its link."""
+    creds = _get_google_credentials()
+    if not creds:
+        return f"حساب جوجل غير مربوط. {google_auth_link()}"
+    ctx = current_chat_ctx_var.get()
+    if not ctx or ctx["chat_id"] not in LAST_EXCEL_BY_CHAT:
+        return "لا يوجد ملف إكسيل تم إنشاؤه في هذه المحادثة بعد لرفعه على Google Sheets."
+    excel_info = LAST_EXCEL_BY_CHAT[ctx["chat_id"]]
+    sheet_title = (title or excel_info["filename"]).replace(".xlsx", "")
+    drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    media = MediaIoBaseUpload(
+        io.BytesIO(excel_info["data"]),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        resumable=False,
+    )
+    file_meta = {
+        "name": sheet_title,
+        "mimeType": "application/vnd.google-apps.spreadsheet",
+    }
+    uploaded = drive_service.files().create(body=file_meta, media_body=media, fields="id,webViewLink").execute()
+    link = uploaded.get("webViewLink") or f"https://docs.google.com/spreadsheets/d/{uploaded['id']}/edit"
+    return f"تم رفع الملف '{sheet_title}' على Google Sheets بنجاح:\n{link}"
+
+
+def list_mcp_servers() -> str:
+    """List configured remote MCP servers from MCP_SERVERS_JSON."""
+    if not MCP_SERVERS_JSON:
+        return "لا توجد سيرفرات MCP مضافة حالياً في MCP_SERVERS_JSON."
+    try:
+        servers = json.loads(MCP_SERVERS_JSON)
+        return json.dumps(servers, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        return f"خطأ في قراءة MCP_SERVERS_JSON: {exc}"
+
+
 AGENT_TOOLS: dict[str, list[Any]] = {
-    "omar": [delegate_to_agent],
+    "omar": [
+        delegate_to_agent,
+        google_auth_link,
+        gmail_list_messages,
+        gmail_send_email,
+        calendar_list_events,
+        calendar_create_event,
+        docs_create_document,
+        sheets_upload_last_excel,
+        list_mcp_servers,
+    ],
     "sara": [],
     "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill],
     "ahmed": [create_code_file],
@@ -1121,6 +1297,60 @@ async def health_check() -> dict[str, Any]:
         "sara_skill_loaded": bool(SARA_SKILL_TEXT),
         "dynamic_skills": {k: sorted(v) for k, v in SKILLS.items()},
     }
+
+
+@app.get("/auth/google")
+async def google_oauth_start() -> RedirectResponse:
+    """Start Google OAuth 2.0 flow to grant Omar access to Gmail, Calendar, Docs, and Sheets."""
+    if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
+        raise HTTPException(status_code=400, detail="GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set.")
+    base = RENDER_EXTERNAL_URL or "http://localhost:8000"
+    redirect_uri = f"{base}/auth/google/callback"
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        },
+        scopes=GOOGLE_SCOPES,
+        redirect_uri=redirect_uri,
+    )
+    auth_url, _ = flow.authorization_url(access_type="offline", prompt="consent", include_granted_scopes="true")
+    return RedirectResponse(url=auth_url)
+
+
+@app.get("/auth/google/callback")
+async def google_oauth_callback(code: str) -> HTMLResponse:
+    """Handle Google OAuth callback and store refresh token."""
+    global GOOGLE_REFRESH_TOKEN
+    if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
+        raise HTTPException(status_code=400, detail="GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set.")
+    base = RENDER_EXTERNAL_URL or "http://localhost:8000"
+    redirect_uri = f"{base}/auth/google/callback"
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        },
+        scopes=GOOGLE_SCOPES,
+        redirect_uri=redirect_uri,
+    )
+    flow.fetch_token(code=code)
+    creds = flow.credentials
+    if creds.refresh_token:
+        GOOGLE_REFRESH_TOKEN = creds.refresh_token
+    return HTMLResponse(
+        f"<h3>تم ربط حساب Google بنجاح!</h3>"
+        f"<p>أضف المتغير التالي في Railway Variables باسم <code>GOOGLE_REFRESH_TOKEN</code> حتى لا يضيع عند إعادة التشغيل:</p>"
+        f"<pre>{creds.refresh_token or 'Already saved'}</pre>"
+    )
 
 
 @app.post("/webhook/{agent_key}")
