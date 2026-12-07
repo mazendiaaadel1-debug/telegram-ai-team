@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from collections import deque
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -59,6 +60,9 @@ MCP_SERVERS_JSON = os.getenv("MCP_SERVERS_JSON", "").strip()
 # Facebook Page (Meta Graph API)
 FB_PAGE_ACCESS_TOKEN = os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip()
 FB_PAGE_ID = os.getenv("FB_PAGE_ID", "").strip()
+
+# Persistent SQLite memory database
+DB_PATH = os.getenv("DB_PATH", str(Path(__file__).resolve().parent / "memory.db")).strip()
 
 # Skills are stored on a dedicated git branch so saving one never redeploys the app.
 GITHUB_REPO = os.getenv("GITHUB_REPO", "mazendiaaadel1-debug/telegram-ai-team").strip()
@@ -703,21 +707,31 @@ def delegate_to_agent(agent_key: str, task: str, handoff_message: str = "") -> s
             ).result(timeout=30)
 
         for file_item in sub_files:
+            is_photo = bool(file_item.get("is_photo"))
             asyncio.run_coroutine_threadsafe(
-                send_chat_action(token, chat_id, "upload_document"),
+                send_chat_action(token, chat_id, "upload_photo" if is_photo else "upload_document"),
                 loop,
             ).result(timeout=15)
-            asyncio.run_coroutine_threadsafe(
-                send_telegram_document(
+            coro = (
+                send_telegram_photo(
                     token=token,
                     chat_id=chat_id,
                     filename=file_item["filename"],
                     data=file_item["data"],
                     caption=file_item["caption"],
                     reply_to_message_id=message_id,
-                ),
-                loop,
-            ).result(timeout=60)
+                )
+                if is_photo
+                else send_telegram_document(
+                    token=token,
+                    chat_id=chat_id,
+                    filename=file_item["filename"],
+                    data=file_item["data"],
+                    caption=file_item["caption"],
+                    reply_to_message_id=message_id,
+                )
+            )
+            asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=60)
 
         files_note = f" (أرسل {len(sub_files)} ملف)" if sub_files else ""
         return f"[{AGENT_DISPLAY_NAMES[target]}]{files_note}:\n{reply_text}"
@@ -998,6 +1012,69 @@ def fb_create_post(message: str) -> str:
         return f"فشل نشر البوست: {exc}"
 
 
+def web_search(query: str, max_results: int = 5) -> str:
+    """Search the live web using DuckDuckGo for trends, prices, competitors, or technical info."""
+    if not (query or "").strip():
+        return "يرجى كتابة كلمة بحث."
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get("https://html.duckduckgo.com/html/", params={"q": query.strip()})
+        if resp.status_code != 200:
+            return f"فشل البحث على الويب (HTTP {resp.status_code})."
+        matches = re.findall(
+            r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?'
+            r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
+            resp.text,
+            re.DOTALL,
+        )
+        if not matches:
+            return f"لم يتم العثور على نتائج لـ '{query}'."
+        results = []
+        for href, title, snippet in matches[: max(1, min(max_results, 8))]:
+            clean_title = re.sub(r"<[^>]+>", "", title).strip()
+            clean_snippet = re.sub(r"<[^>]+>", "", snippet).strip()
+            results.append(f"- {clean_title}\n  {clean_snippet}\n  {href}")
+        return "\n\n".join(results)
+    except Exception as exc:
+        return f"حدث خطأ أثناء البحث على الويب: {exc}"
+
+
+def generate_image(prompt: str, caption: str = "", aspect_ratio: str = "9:16") -> str:
+    """Generate an AI image using Gemini/Imagen and send it directly to the Telegram group."""
+    if genai_client is None:
+        return "GEMINI_API_KEY غير مضبوط."
+    ratio = aspect_ratio if aspect_ratio in ("1:1", "9:16", "16:9", "3:4", "4:3") else "9:16"
+    try:
+        result = genai_client.models.generate_images(
+            model="imagen-3.0-generate-002",
+            prompt=prompt,
+            config=types.GenerateImagesConfig(
+                number_of_images=1,
+                aspect_ratio=ratio,
+                output_mime_type="image/png",
+            ),
+        )
+        images = getattr(result, "generated_images", None) or []
+        if not images:
+            return "لم يتمكن النموذج من توليد الصورة، جرّب تعديل الوصف."
+        img_bytes = images[0].image.image_bytes
+        queue = pending_files_var.get()
+        if queue is None:
+            return "Image generated, but no active delivery queue is attached."
+        queue.append(
+            {
+                "filename": "generated_image.png",
+                "data": img_bytes,
+                "caption": (caption or "")[:1000],
+                "is_photo": True,
+            }
+        )
+        return "تم توليد الصورة بنجاح وإرفاقها للإرسال في الجروب."
+    except Exception as exc:
+        logger.exception("Image generation failed: %s", exc)
+        return f"فشل توليد الصورة: {exc}"
+
+
 AGENT_TOOLS: dict[str, list[Any]] = {
     "omar": [
         delegate_to_agent,
@@ -1016,8 +1093,8 @@ AGENT_TOOLS: dict[str, list[Any]] = {
         fb_reply_to_comment,
         fb_create_post,
     ],
-    "sara": [],
-    "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill],
+    "sara": [web_search, generate_image],
+    "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill, web_search],
     "ahmed": [create_code_file],
     "mahmoud": [create_excel_file, create_text_report],
 }
@@ -1120,6 +1197,30 @@ async def send_telegram_document(
         logger.error("Failed to send document '%s': %s", filename, exc)
 
 
+async def send_telegram_photo(
+    token: str,
+    chat_id: int,
+    filename: str,
+    data: bytes,
+    caption: str = "",
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Send a generated image to Telegram via sendPhoto."""
+    assert http_client is not None
+    form_data: dict[str, Any] = {"chat_id": str(chat_id)}
+    if caption:
+        form_data["caption"] = caption[:1024]
+    if reply_to_message_id is not None:
+        form_data["reply_to_message_id"] = str(reply_to_message_id)
+
+    files = {"photo": (filename, data, "image/png")}
+    try:
+        resp = await http_client.post(_tg_url(token, "sendPhoto"), data=form_data, files=files)
+        resp.raise_for_status()
+    except Exception as exc:
+        logger.error("Failed to send photo '%s': %s", filename, exc, exc_info=True)
+
+
 async def download_telegram_file(token: str, file_id: str) -> bytes:
     """Resolve file_path via getFile and download raw bytes from Telegram."""
     assert http_client is not None
@@ -1169,9 +1270,41 @@ def detect_agent_from_text(text: str) -> str | None:
     return earliest_agent
 
 
+def _init_db() -> None:
+    """Initialize SQLite tables for persistent chat memory and pinned project context."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_memory ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "chat_id INTEGER NOT NULL, "
+            "sender TEXT NOT NULL, "
+            "text TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS project_context ("
+            "chat_id INTEGER PRIMARY KEY, "
+            "context TEXT NOT NULL)"
+        )
+        conn.commit()
+
+
+_init_db()
+
+
 def get_chat_history(chat_id: int) -> deque[dict[str, str]]:
     if chat_id not in CHAT_MEMORY:
-        CHAT_MEMORY[chat_id] = deque(maxlen=50)
+        dq: deque[dict[str, str]] = deque(maxlen=50)
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                rows = conn.execute(
+                    "SELECT sender, text FROM chat_memory WHERE chat_id = ? ORDER BY id DESC LIMIT 50",
+                    (chat_id,),
+                ).fetchall()
+            for sender, text in reversed(rows):
+                dq.append({"sender": sender, "text": text})
+        except Exception as exc:
+            logger.warning("Failed to load chat_memory from SQLite: %s", exc)
+        CHAT_MEMORY[chat_id] = dq
     return CHAT_MEMORY[chat_id]
 
 
@@ -1179,20 +1312,52 @@ def update_project_context(chat_id: int, user_text: str) -> None:
     """Pin the main user request/topic so agents never lose track of what they are building."""
     cleaned = (user_text or "").strip()
     if len(cleaned) >= 15:
-        CHAT_PROJECT_CONTEXT[chat_id] = cleaned[:1500]
+        ctx_text = cleaned[:1500]
+        CHAT_PROJECT_CONTEXT[chat_id] = ctx_text
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute(
+                    "INSERT INTO project_context (chat_id, context) VALUES (?, ?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET context = excluded.context",
+                    (chat_id, ctx_text),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.warning("Failed to save project_context to SQLite: %s", exc)
 
 
 def append_memory(chat_id: int, sender: str, text: str) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
         return
-    get_chat_history(chat_id).append({"sender": sender, "text": cleaned[:2000]})
+    clipped = cleaned[:2000]
+    get_chat_history(chat_id).append({"sender": sender, "text": clipped})
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO chat_memory (chat_id, sender, text) VALUES (?, ?, ?)",
+                (chat_id, sender, clipped),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Failed to append chat_memory to SQLite: %s", exc)
 
 
 def format_conversation_prompt(chat_id: int, current_user: str, current_text: str) -> str:
     """Build a single prompt containing pinned project context, rolling group history, and the current message."""
     history = list(get_chat_history(chat_id))
     parts: list[str] = []
+    if chat_id not in CHAT_PROJECT_CONTEXT:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                row = conn.execute(
+                    "SELECT context FROM project_context WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()
+            if row and row[0]:
+                CHAT_PROJECT_CONTEXT[chat_id] = row[0]
+        except Exception as exc:
+            logger.warning("Failed to load project_context from SQLite: %s", exc)
     pinned = CHAT_PROJECT_CONTEXT.get(chat_id)
     if pinned:
         parts.append(f"📌 سياق المشروع / الهدف الحالي في الجروب (التزم به ولا تخرج عنه):\n{pinned}\n")
@@ -1302,15 +1467,26 @@ async def process_agent_turn(
         await send_telegram_text(token, chat_id, reply_text, reply_to_message_id=message_id)
 
     for file_item in queued_files:
-        await send_chat_action(token, chat_id, "upload_document")
-        await send_telegram_document(
-            token=token,
-            chat_id=chat_id,
-            filename=file_item["filename"],
-            data=file_item["data"],
-            caption=file_item["caption"],
-            reply_to_message_id=message_id,
-        )
+        is_photo = bool(file_item.get("is_photo"))
+        await send_chat_action(token, chat_id, "upload_photo" if is_photo else "upload_document")
+        if is_photo:
+            await send_telegram_photo(
+                token=token,
+                chat_id=chat_id,
+                filename=file_item["filename"],
+                data=file_item["data"],
+                caption=file_item["caption"],
+                reply_to_message_id=message_id,
+            )
+        else:
+            await send_telegram_document(
+                token=token,
+                chat_id=chat_id,
+                filename=file_item["filename"],
+                data=file_item["data"],
+                caption=file_item["caption"],
+                reply_to_message_id=message_id,
+            )
 
 
 async def process_voice_message(
