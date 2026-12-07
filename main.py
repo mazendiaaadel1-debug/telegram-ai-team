@@ -77,9 +77,12 @@ SKILLS: dict[str, dict[str, str]] = {}
 # Shared per-chat rolling memory (last 15 turns across users & agents)
 CHAT_MEMORY: dict[int, deque[dict[str, str]]] = {}
 
-# Concurrency-safe per-request file attachment queue
+# Concurrency-safe per-request file attachment queue & chat context
 pending_files_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "pending_files_var", default=None
+)
+current_chat_ctx_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "current_chat_ctx_var", default=None
 )
 
 # Gemini SDK client
@@ -117,9 +120,15 @@ def _base_system_prompt(agent_key: str) -> str:
             "4. محمود: محلل البيانات، ينشئ ملفات Excel (.xlsx) وتقارير منظمة ويرسلها كملفات.\n\n"
             "قواعد عملك:\n"
             "- تكلم بالعامية المصرية المهنية، باختصار ووضوح وحسم.\n"
-            "- عندما يطلب منك المستخدم مشروعاً كبيراً أو خطة عمل، قسّم المهمة بوضوح إلى خطوات محددة "
-            "واذكر اسم الوكيل المسؤول عن كل خطوة ليقوم المستخدم بمناداته وتنفيذها.\n"
-            "- لا تكتب أكواداً برمجية طويلة ولا سكريبتات ريلز بنفسك؛ وجّهها لأحمد أو سارة."
+            "- لديك أداة `delegate_to_agent(agent_key, task)` لتكليف أي عضو في فريقك (`sara`, `adam`, `ahmed`, `mahmoud`) "
+            "بتنفيذ مهمة وإرسال نتيجته مباشرة في جروب التليجرام.\n"
+            "- عندما يطلب منك المستخدم مهمة أو مشروعاً:\n"
+            "  1. وزّع المهام على العضو أو الأعضاء المختصين باستخدام `delegate_to_agent`.\n"
+            "  2. راجع نتائجهم؛ وإذا احتاجت المهمة تنسيقاً أو نقاشاً أو تعديلاً بين عضوين (مثلاً بحث من آدم ثم كود من أحمد، "
+            "أو سكريبت من سارة ثم جدول من محمود)، مرّر نتيجة الأول للثاني عبر `delegate_to_agent` ليكملوا العمل معاً.\n"
+            "  3. بعد أن ينهي الفريق كل المطلوب، أرسل رسالة ختامية واضحة للمستخدم تبدأ بعبارة: "
+            '"تم إنجاز المهمة وهذا هو إتمام المهمة:" وتلخص ما أنجزه كل عضو.\n'
+            "- لا تكتب أكواداً برمجية طويلة ولا سكريبتات ريلز بنفسك؛ وجّهها دائماً لأحمد أو سارة أو المختص."
         )
 
     if agent_key == "sara":
@@ -600,8 +609,77 @@ def read_github_file(repo: str, path: str, ref: str = "") -> str:
         return f"Could not read file: {exc}"
 
 
+def delegate_to_agent(agent_key: str, task: str) -> str:
+    """Delegate a task from Omar to a team member (sara, adam, ahmed, mahmoud) and post their reply to the group."""
+    target = (agent_key or "").strip().lower()
+    if target not in ("sara", "adam", "ahmed", "mahmoud"):
+        return f"Invalid agent_key '{agent_key}'. Choose one of: sara, adam, ahmed, mahmoud."
+
+    token = AGENT_TOKENS.get(target)
+    if not token:
+        return f"Agent '{target}' has no configured Telegram bot token."
+
+    ctx = current_chat_ctx_var.get()
+    if not ctx:
+        return "No active Telegram chat context available for delegation."
+
+    chat_id: int = ctx["chat_id"]
+    message_id: int = ctx["message_id"]
+    loop: asyncio.AbstractEventLoop = ctx["loop"]
+
+    # Isolate per-subagent file attachments
+    prev_files_token = pending_files_var.set([])
+    try:
+        asyncio.run_coroutine_threadsafe(
+            send_chat_action(token, chat_id, "typing"),
+            loop,
+        ).result(timeout=15)
+
+        omar_label = AGENT_DISPLAY_NAMES["omar"]
+        sub_prompt = format_conversation_prompt(chat_id, omar_label, task)
+        append_memory(chat_id, omar_label, f"[توجيه إلى {AGENT_DISPLAY_NAMES[target]}]: {task}")
+
+        reply_text = _generate_agent_reply_sync(target, sub_prompt)
+        sub_files = pending_files_var.get() or []
+
+        if not reply_text and sub_files:
+            reply_text = "تم تجهيز الملفات المطلوبة وبعتّهالك دلوقتي."
+
+        if reply_text:
+            append_memory(chat_id, AGENT_DISPLAY_NAMES[target], reply_text)
+            asyncio.run_coroutine_threadsafe(
+                send_telegram_text(token, chat_id, reply_text, reply_to_message_id=message_id),
+                loop,
+            ).result(timeout=30)
+
+        for file_item in sub_files:
+            asyncio.run_coroutine_threadsafe(
+                send_chat_action(token, chat_id, "upload_document"),
+                loop,
+            ).result(timeout=15)
+            asyncio.run_coroutine_threadsafe(
+                send_telegram_document(
+                    token=token,
+                    chat_id=chat_id,
+                    filename=file_item["filename"],
+                    data=file_item["data"],
+                    caption=file_item["caption"],
+                    reply_to_message_id=message_id,
+                ),
+                loop,
+            ).result(timeout=60)
+
+        files_note = f" (أرسل {len(sub_files)} ملف)" if sub_files else ""
+        return f"[{AGENT_DISPLAY_NAMES[target]}]{files_note}:\n{reply_text}"
+    except Exception as exc:
+        logger.exception("Delegation to '%s' failed: %s", target, exc)
+        return f"Failed to get response from {target}: {exc}"
+    finally:
+        pending_files_var.reset(prev_files_token)
+
+
 AGENT_TOOLS: dict[str, list[Any]] = {
-    "omar": [],
+    "omar": [delegate_to_agent],
     "sara": [],
     "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill],
     "ahmed": [create_code_file],
@@ -836,9 +914,16 @@ async def process_agent_turn(
         logger.warning("Target agent '%s' has no configured bot token.", target_agent)
         return
 
-    # Isolate per-request generated files using ContextVar
+    # Isolate per-request generated files and chat context using ContextVar
     files_queue: list[dict[str, Any]] = []
-    pending_files_var.set(files_queue)
+    files_token = pending_files_var.set(files_queue)
+    ctx_token = current_chat_ctx_var.set(
+        {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "loop": asyncio.get_running_loop(),
+        }
+    )
 
     await send_chat_action(token, chat_id, "typing")
 
@@ -856,8 +941,11 @@ async def process_agent_turn(
             reply_to_message_id=message_id,
         )
         return
+    finally:
+        current_chat_ctx_var.reset(ctx_token)
 
     queued_files = pending_files_var.get() or []
+    pending_files_var.reset(files_token)
 
     if not reply_text and queued_files:
         reply_text = "تم تجهيز الملفات المطلوبة وبعتّهالك دلوقتي."
