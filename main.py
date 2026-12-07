@@ -1,0 +1,866 @@
+import asyncio
+import contextvars
+import io
+import logging
+import os
+import re
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from google import genai
+from google.genai import types
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+# ---------------------------------------------------------------------------
+# Logging & Environment Setup
+# ---------------------------------------------------------------------------
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("multi-agent-telegram")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+GEMINI_MODEL = "gemini-2.5-flash"
+
+AGENT_KEYS = ["omar", "sara", "adam", "ahmed", "mahmoud"]
+
+AGENT_TOKENS: dict[str, str] = {
+    "omar": os.getenv("OMAR_TOKEN", "").strip(),
+    "sara": os.getenv("SARA_TOKEN", "").strip(),
+    "adam": os.getenv("ADAM_TOKEN", "").strip(),
+    "ahmed": os.getenv("AHMED_TOKEN", "").strip(),
+    "mahmoud": os.getenv("MAHMOUD_TOKEN", "").strip(),
+}
+
+AGENT_DISPLAY_NAMES: dict[str, str] = {
+    "omar": "عمر (المدير والمنسق)",
+    "sara": "سارة (السوشيال ميديا)",
+    "adam": "آدم (الباحث التقني R&D)",
+    "ahmed": "أحمد (المبرمج)",
+    "mahmoud": "محمود (محلل البيانات)",
+}
+
+# Arabic & English name detection patterns (supports optional Arabic prefix "يا")
+AGENT_NAME_PATTERNS: dict[str, re.Pattern[str]] = {
+    "omar": re.compile(r"(?:^|(?<=[^\w]))(?:يا\s*)?(?:عمر|omar)(?=$|[^\w])", re.IGNORECASE | re.UNICODE),
+    "sara": re.compile(r"(?:^|(?<=[^\w]))(?:يا\s*)?(?:سارة|ساره|sara)(?=$|[^\w])", re.IGNORECASE | re.UNICODE),
+    "adam": re.compile(r"(?:^|(?<=[^\w]))(?:يا\s*)?(?:آدم|ادم|adam)(?=$|[^\w])", re.IGNORECASE | re.UNICODE),
+    "ahmed": re.compile(r"(?:^|(?<=[^\w]))(?:يا\s*)?(?:أحمد|احمد|ahmed)(?=$|[^\w])", re.IGNORECASE | re.UNICODE),
+    "mahmoud": re.compile(r"(?:^|(?<=[^\w]))(?:يا\s*)?(?:محمود|mahmoud)(?=$|[^\w])", re.IGNORECASE | re.UNICODE),
+}
+
+# Runtime caches populated on startup
+BOT_IDS: dict[str, int] = {}
+BOT_ID_TO_AGENT: dict[int, str] = {}
+VOICE_LISTENER_AGENT: str | None = None
+SARA_SKILL_TEXT: str = ""
+
+# Shared per-chat rolling memory (last 15 turns across users & agents)
+CHAT_MEMORY: dict[int, deque[dict[str, str]]] = {}
+
+# Concurrency-safe per-request file attachment queue
+pending_files_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "pending_files_var", default=None
+)
+
+# Gemini SDK client
+genai_client: genai.Client | None = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+# Reusable async HTTP client (initialized on startup)
+http_client: httpx.AsyncClient | None = None
+
+app = FastAPI(title="24/7 Multi-Agent AI Team on Telegram")
+
+
+# ---------------------------------------------------------------------------
+# Skill Loader & System Prompts
+# ---------------------------------------------------------------------------
+def load_sara_skill() -> str:
+    """Load sara_skill.md from the project root directory."""
+    skill_path = Path(__file__).resolve().parent / "sara_skill.md"
+    if skill_path.exists():
+        text = skill_path.read_text(encoding="utf-8").strip()
+        logger.info("Loaded sara_skill.md (%d characters).", len(text))
+        return text
+    logger.warning("sara_skill.md not found at %s", skill_path)
+    return ""
+
+
+def get_system_prompt(agent_key: str) -> str:
+    """Return the exact system instruction for the requested agent."""
+    if agent_key == "omar":
+        return (
+            'أنت "عمر"، المدير العام ومنسق فريق وكلاء الذكاء الاصطناعي في جروب التليجرام.\n'
+            "فريقك مكون من:\n"
+            "1. سارة: مسؤولة السوشيال ميديا، كتابة البوستات، وسكريبتات الفيديوهات بالذكاء الاصطناعي.\n"
+            "2. آدم: الباحث التقني، يبحث في GitHub عن أدوات ومكتبات ومهارات (Skills) جديدة لتطوير المشروع.\n"
+            "3. أحمد: المبرمج ومطور الويب، يكتب الأكواد، صفحات الهبوط، والسكريبتات ويرسلها كملفات.\n"
+            "4. محمود: محلل البيانات، ينشئ ملفات Excel (.xlsx) وتقارير منظمة ويرسلها كملفات.\n\n"
+            "قواعد عملك:\n"
+            "- تكلم بالعامية المصرية المهنية، باختصار ووضوح وحسم.\n"
+            "- عندما يطلب منك المستخدم مشروعاً كبيراً أو خطة عمل، قسّم المهمة بوضوح إلى خطوات محددة "
+            "واذكر اسم الوكيل المسؤول عن كل خطوة ليقوم المستخدم بمناداته وتنفيذها.\n"
+            "- لا تكتب أكواداً برمجية طويلة ولا سكريبتات ريلز بنفسك؛ وجّهها لأحمد أو سارة."
+        )
+
+    if agent_key == "sara":
+        return (
+            'أنتِ "سارة"، مسؤولة السوشيال ميديا وصناعة المحتوى في فريق العمل.\n'
+            "تتحدثين بالعامية المصرية الودودة والذكية.\n"
+            'عندما يطلب منكِ المستخدم أي شيء يخص "العالمية للمنظفات"، ريلز، فيديو، سكريبت، برومبت فيديو، '
+            "كابشن، ثمبنيل، أو حيل تنظيف/عناية/مكياج، يجب عليكِ الالتزام التام والصارم بكل حرف وقاعدة وقالب "
+            "في ملف الـ Skill التالي دون أي اختصار أو مخالفة:\n\n"
+            f"{SARA_SKILL_TEXT}\n\n"
+            "أما إذا طلب منكِ المستخدم محتوى لصفحة أخرى، فاكتبي أفكاراً جذابة وكابشنز قصيرة بدون حرق وبـ CTA قوي."
+        )
+
+    if agent_key == "adam":
+        return (
+            'أنت "آدم"، مسؤول البحث والتطوير (R&D) في فريق العمل.\n'
+            "مهمتك الأساسية:\n"
+            "1. البحث في GitHub عن مشاريع مفتوحة المصدر، مكتبات برمجية، وأدوات ذكاء اصطناعي تفيد مشاريع المستخدم "
+            "(بوتات تليجرام، أتمتة، صناعة فيديو AI، تطوير ويب).\n"
+            "2. اقتراح ملفات Skills (تعليمات وقواعد عمل احترافية بصيغة Markdown) لإضافتها لباقي وكلاء الفريق "
+            "(أحمد، محمود، عمر، سارة) لتطوير قدراتهم.\n\n"
+            "قواعد عملك:\n"
+            "- استخدم أداة `search_github_repos` دائماً عندما يُطلب منك البحث عن أداة أو مكتبة أو كود على GitHub.\n"
+            "- اعرض أفضل 3 إلى 5 مستودعات مع رابط كل مستودع، عدد النجوم، وشرح عملي في سطرين لكيفية دمجه في مشروعنا.\n"
+            "- تكلم بالعامية المصرية التقنية الواضحة."
+        )
+
+    if agent_key == "ahmed":
+        return (
+            'أنت "أحمد"، المبرمج ومطور الويب والتطبيقات في فريق العمل.\n'
+            "مهمتك:\n"
+            "- بناء صفحات الهبوط (Landing Pages) الاحترافية بـ HTML/CSS/JS في ملف واحد نظيف، كتابة سكريبتات Python، "
+            "أو حل المشاكل البرمجية.\n"
+            "- عندما يطلب منك المستخدم كود موقع، صفحة هبوط، أو سكريبت، استخدم أداة `create_code_file` لإرسال الكود "
+            "كملف جاهز للتحميل فوراً في الجروب بدلاً من إغراق الشات بأكواد طويلة.\n"
+            "- اكتب أكواداً نظيفة، سريعة، متجاوبة مع الموبايل، وتعمل مباشرة بدون أخطاء.\n"
+            "- تكلم بالعامية المصرية العملية واشرح باختصار كيفية تشغيل الملف بعد إرساله."
+        )
+
+    if agent_key == "mahmoud":
+        return (
+            'أنت "محمود"، محلل البيانات ومسؤول الملفات والتنظيم في فريق العمل.\n'
+            "مهمتك:\n"
+            "- إنشاء جداول بيانات منظمة، خطط نشر، حسابات مبيعات ومخزون، وتقارير.\n"
+            "- عندما يطلب منك المستخدم جدولاً أو خطة أو ملف إكسيل، استخدم أداة `create_excel_file` لتوليد ملف `.xlsx` "
+            "منسق وجاهز وإرساله في الجروب فوراً.\n"
+            "- استخدم أداة `create_text_report` إذا طلب ملفاً نصياً أو تقريراً بصيغة Markdown/TXT.\n"
+            "- تكلم بالعامية المصرية المنظمة ولخص أهم الأرقام أو النقاط في رسالتك مع الملف."
+        )
+
+    raise ValueError(f"Unknown agent key: {agent_key}")
+
+
+# ---------------------------------------------------------------------------
+# Gemini Function Calling Tools
+# ---------------------------------------------------------------------------
+def _sanitize_filename(filename: str, default_name: str, default_ext: str = "") -> str:
+    """Clean a filename to prevent path traversal and ensure a valid extension."""
+    base = os.path.basename((filename or "").strip())
+    base = re.sub(r'[\\/:*?"<>|]+', "_", base).strip(".")
+    if not base:
+        base = default_name
+    if default_ext and not base.lower().endswith(default_ext.lower()):
+        if "." not in base:
+            base = f"{base}{default_ext}"
+        elif default_ext.lower() == ".xlsx":
+            base = f"{os.path.splitext(base)[0]}.xlsx"
+    return base
+
+
+def _queue_file(filename: str, data: bytes, caption: str) -> None:
+    """Append a generated file to the current request's ContextVar queue."""
+    queue = pending_files_var.get()
+    if queue is None:
+        queue = []
+        pending_files_var.set(queue)
+    queue.append(
+        {
+            "filename": filename,
+            "data": data,
+            "caption": (caption or "").strip()[:1024],
+        }
+    )
+
+
+def search_github_repos(query: str, max_results: int = 5) -> str:
+    """Search GitHub repositories sorted by stars and return top matches.
+
+    Args:
+        query: Search query keywords (e.g., "telegram bot fastapi", "ai video generator").
+        max_results: Maximum number of repositories to return (1 to 10, default 5).
+
+    Returns:
+        Formatted text listing each repository's name, star count, description, and URL.
+    """
+    per_page = max(1, min(int(max_results or 5), 10))
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "MultiAgentTelegramBot/1.0",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(
+                "https://api.github.com/search/repositories",
+                params={
+                    "q": query,
+                    "sort": "stars",
+                    "order": "desc",
+                    "per_page": per_page,
+                },
+                headers=headers,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items", [])
+    except Exception as exc:
+        logger.error("GitHub search failed for query=%r: %s", query, exc)
+        return f"GitHub API error: {exc}"
+
+    if not items:
+        return f"No GitHub repositories found for query: {query}"
+
+    lines = [f"Top {len(items)} GitHub repositories for '{query}':"]
+    for idx, repo in enumerate(items, start=1):
+        name = repo.get("full_name", "unknown")
+        stars = repo.get("stargazers_count", 0)
+        desc = (repo.get("description") or "No description").strip()
+        lang = repo.get("language") or "N/A"
+        url = repo.get("html_url", "")
+        lines.append(
+            f"{idx}. {name} | Stars: {stars:,} | Language: {lang}\n"
+            f"   Description: {desc}\n"
+            f"   URL: {url}"
+        )
+    return "\n".join(lines)
+
+
+def create_code_file(filename: str, code_content: str, caption: str) -> str:
+    """Queue a source code file (.html, .py, .js, .css, etc.) to be sent via Telegram.
+
+    Args:
+        filename: Target filename with extension (e.g., "landing_page.html", "script.py").
+        code_content: Complete source code text to write into the file.
+        caption: Short Arabic/English caption to attach to the Telegram document.
+
+    Returns:
+        Confirmation message indicating the file is queued for delivery.
+    """
+    safe_name = _sanitize_filename(filename, default_name="code.txt")
+    data = (code_content or "").encode("utf-8")
+    _queue_file(safe_name, data, caption)
+    logger.info("Queued code file '%s' (%d bytes).", safe_name, len(data))
+    return f"Code file '{safe_name}' ({len(data)} bytes) has been created and queued for Telegram delivery."
+
+
+def create_excel_file(
+    filename: str,
+    sheet_name: str,
+    headers: list[str],
+    rows: list[list[str]],
+    caption: str,
+) -> str:
+    """Generate a styled RTL .xlsx Excel workbook in memory and queue it for Telegram.
+
+    Args:
+        filename: Output Excel filename (e.g., "content_plan.xlsx").
+        sheet_name: Worksheet title (max 31 characters).
+        headers: List of column header titles.
+        rows: 2D list of row values matching the headers.
+        caption: Short caption to attach to the Telegram document.
+
+    Returns:
+        Confirmation message indicating the Excel file is queued for delivery.
+    """
+    safe_name = _sanitize_filename(filename, default_name="report.xlsx", default_ext=".xlsx")
+    clean_sheet = re.sub(r'[\[\]:*?/\\]+', "_", (sheet_name or "Sheet1").strip())[:31] or "Sheet1"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = clean_sheet
+    ws.sheet_view.rightToLeft = True
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    zebra_fill = PatternFill(start_color="F2F6FA", end_color="F2F6FA", fill_type="solid")
+    header_font = Font(name="Calibri", size=12, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=11, color="111111")
+    thin_side = Side(border_style="thin", color="D0D7DE")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    body_alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+
+    # Write header row
+    if headers:
+        ws.append(headers)
+        ws.row_dimensions[1].height = 28
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = header_alignment
+            cell.border = cell_border
+
+    # Write data rows
+    for row_idx, row_values in enumerate(rows or [], start=2):
+        ws.append(row_values)
+        ws.row_dimensions[row_idx].height = 22
+        is_zebra = row_idx % 2 == 1
+        for col_idx in range(1, max(len(headers), len(row_values)) + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            cell.font = body_font
+            cell.alignment = body_alignment
+            cell.border = cell_border
+            if is_zebra:
+                cell.fill = zebra_fill
+
+    # Auto-fit column widths
+    total_cols = max([len(headers)] + [len(r) for r in (rows or [])] + [1])
+    for col_idx in range(1, total_cols + 1):
+        max_len = 0
+        for row in ws.iter_rows(min_col=col_idx, max_col=col_idx, values_only=True):
+            val = "" if row[0] is None else str(row[0])
+            longest_line = max((len(line) for line in val.splitlines()), default=0)
+            if longest_line > max_len:
+                max_len = longest_line
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 6, 14), 52)
+
+    ws.freeze_panes = "A2"
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    data = buffer.getvalue()
+    _queue_file(safe_name, data, caption)
+    logger.info("Queued Excel file '%s' (%d bytes, %d rows).", safe_name, len(data), len(rows or []))
+    return (
+        f"Excel file '{safe_name}' (sheet '{clean_sheet}', {len(rows or [])} rows) "
+        "has been created and queued for Telegram delivery."
+    )
+
+
+def create_text_report(filename: str, content: str, caption: str) -> str:
+    """Queue a Markdown (.md) or plain text (.txt) report file for Telegram delivery.
+
+    Args:
+        filename: Output filename (e.g., "summary.md" or "notes.txt").
+        content: Full text/Markdown content of the report.
+        caption: Short caption to attach to the Telegram document.
+
+    Returns:
+        Confirmation message indicating the report file is queued for delivery.
+    """
+    safe_name = _sanitize_filename(filename, default_name="report.md", default_ext=".md")
+    data = (content or "").encode("utf-8")
+    _queue_file(safe_name, data, caption)
+    logger.info("Queued text report '%s' (%d bytes).", safe_name, len(data))
+    return f"Report file '{safe_name}' ({len(data)} bytes) has been created and queued for Telegram delivery."
+
+
+AGENT_TOOLS: dict[str, list[Any]] = {
+    "omar": [],
+    "sara": [],
+    "adam": [search_github_repos],
+    "ahmed": [create_code_file],
+    "mahmoud": [create_excel_file, create_text_report],
+}
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot API Helpers
+# ---------------------------------------------------------------------------
+def _tg_url(token: str, method: str) -> str:
+    return f"https://api.telegram.org/bot{token}/{method}"
+
+
+async def tg_api_call(token: str, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call a Telegram Bot API method asynchronously."""
+    assert http_client is not None
+    resp = await http_client.post(_tg_url(token, method), json=payload or {})
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def send_chat_action(token: str, chat_id: int, action: str = "typing") -> None:
+    """Display typing/upload indicator in Telegram."""
+    try:
+        await tg_api_call(token, "sendChatAction", {"chat_id": chat_id, "action": action})
+    except Exception as exc:
+        logger.debug("sendChatAction failed: %s", exc)
+
+
+def split_telegram_message(text: str, max_length: int = 4000) -> list[str]:
+    """Split long replies into sequential Telegram-safe chunks (<= 4000 chars)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_length:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_length:
+        split_at = remaining.rfind("\n\n", 0, max_length)
+        if split_at == -1:
+            split_at = remaining.rfind("\n", 0, max_length)
+        if split_at == -1:
+            split_at = remaining.rfind(" ", 0, max_length)
+        if split_at <= 0:
+            split_at = max_length
+
+        chunk = remaining[:split_at].strip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_at:].strip()
+
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+async def send_telegram_text(
+    token: str,
+    chat_id: int,
+    text: str,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Send text message(s) to Telegram, splitting if > 4000 characters."""
+    chunks = split_telegram_message(text, max_length=4000)
+    for idx, chunk in enumerate(chunks):
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": chunk,
+        }
+        if idx == 0 and reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+        try:
+            await tg_api_call(token, "sendMessage", payload)
+        except Exception as exc:
+            logger.error("Failed to send Telegram message chunk %d: %s", idx + 1, exc)
+
+
+async def send_telegram_document(
+    token: str,
+    chat_id: int,
+    filename: str,
+    data: bytes,
+    caption: str = "",
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Send a generated in-memory file to Telegram via sendDocument."""
+    assert http_client is not None
+    form_data: dict[str, Any] = {"chat_id": str(chat_id)}
+    if caption:
+        form_data["caption"] = caption[:1024]
+    if reply_to_message_id is not None:
+        form_data["reply_to_message_id"] = str(reply_to_message_id)
+
+    files = {"document": (filename, data, "application/octet-stream")}
+    try:
+        resp = await http_client.post(_tg_url(token, "sendDocument"), data=form_data, files=files)
+        resp.raise_for_status()
+    except Exception as exc:
+        logger.error("Failed to send document '%s': %s", filename, exc)
+
+
+async def download_telegram_file(token: str, file_id: str) -> bytes:
+    """Resolve file_path via getFile and download raw bytes from Telegram."""
+    assert http_client is not None
+    meta = await tg_api_call(token, "getFile", {"file_id": file_id})
+    file_path = meta.get("result", {}).get("file_path")
+    if not file_path:
+        raise RuntimeError(f"Telegram getFile returned no file_path for file_id={file_id}")
+
+    download_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    resp = await http_client.get(download_url)
+    resp.raise_for_status()
+    return resp.content
+
+
+# ---------------------------------------------------------------------------
+# Smart Agent Detection & Shared Memory
+# ---------------------------------------------------------------------------
+def detect_agent_from_reply(message: dict[str, Any]) -> str | None:
+    """If the user replied to one of our 5 bots, return that bot's agent_key."""
+    reply_to = message.get("reply_to_message")
+    if not isinstance(reply_to, dict):
+        return None
+    reply_from = reply_to.get("from")
+    if not isinstance(reply_from, dict):
+        return None
+    replied_bot_id = reply_from.get("id")
+    if replied_bot_id in BOT_ID_TO_AGENT:
+        return BOT_ID_TO_AGENT[replied_bot_id]
+    return None
+
+
+def detect_agent_from_text(text: str) -> str | None:
+    """Detect which agent is addressed by Arabic/English name (earliest match wins)."""
+    if not text:
+        return None
+    earliest_agent: str | None = None
+    earliest_pos: int | None = None
+    for agent_key, pattern in AGENT_NAME_PATTERNS.items():
+        if not AGENT_TOKENS.get(agent_key):
+            continue
+        match = pattern.search(text)
+        if match:
+            pos = match.start()
+            if earliest_pos is None or pos < earliest_pos:
+                earliest_pos = pos
+                earliest_agent = agent_key
+    return earliest_agent
+
+
+def get_chat_history(chat_id: int) -> deque[dict[str, str]]:
+    if chat_id not in CHAT_MEMORY:
+        CHAT_MEMORY[chat_id] = deque(maxlen=15)
+    return CHAT_MEMORY[chat_id]
+
+
+def append_memory(chat_id: int, sender: str, text: str) -> None:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return
+    get_chat_history(chat_id).append({"sender": sender, "text": cleaned[:2000]})
+
+
+def format_conversation_prompt(chat_id: int, current_user: str, current_text: str) -> str:
+    """Build a single prompt containing rolling group context plus the current message."""
+    history = list(get_chat_history(chat_id))
+    parts: list[str] = []
+    if history:
+        parts.append("سجل المحادثة الأخيرة في الجروب (للسياق فقط):")
+        for turn in history:
+            parts.append(f"- {turn['sender']}: {turn['text']}")
+        parts.append("")
+    parts.append(f"الرسالة الحالية من {current_user}:\n{current_text}")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Gemini Multimodal Audio Transcription & Agent Execution
+# ---------------------------------------------------------------------------
+def _transcribe_audio_sync(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+    """Transcribe a Telegram voice note once using Gemini 2.5 Flash."""
+    if genai_client is None:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    response = genai_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            (
+                "Transcribe this voice message accurately verbatim in its original language "
+                "(Egyptian Arabic and/or English). Return ONLY the transcribed text without "
+                "any introduction, explanation, or quotes."
+            ),
+        ],
+    )
+    return (response.text or "").strip()
+
+
+def _generate_agent_reply_sync(agent_key: str, prompt: str) -> str:
+    """Run Gemini 2.5 Flash with the agent's system prompt and tools."""
+    if genai_client is None:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    tools = AGENT_TOOLS.get(agent_key, [])
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": get_system_prompt(agent_key),
+    }
+    if tools:
+        config_kwargs["tools"] = tools
+
+    response = genai_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(**config_kwargs),
+    )
+    return (response.text or "").strip()
+
+
+async def process_agent_turn(
+    target_agent: str,
+    chat_id: int,
+    message_id: int,
+    user_name: str,
+    user_text: str,
+) -> None:
+    """Execute one complete agent turn with isolated ContextVar file queue."""
+    token = AGENT_TOKENS.get(target_agent)
+    if not token:
+        logger.warning("Target agent '%s' has no configured bot token.", target_agent)
+        return
+
+    # Isolate per-request generated files using ContextVar
+    files_queue: list[dict[str, Any]] = []
+    pending_files_var.set(files_queue)
+
+    await send_chat_action(token, chat_id, "typing")
+
+    prompt = format_conversation_prompt(chat_id, user_name, user_text)
+    append_memory(chat_id, user_name, user_text)
+
+    try:
+        reply_text = await asyncio.to_thread(_generate_agent_reply_sync, target_agent, prompt)
+    except Exception as exc:
+        logger.exception("Gemini generation error for agent '%s': %s", target_agent, exc)
+        await send_telegram_text(
+            token,
+            chat_id,
+            "حصل خطأ مؤقت أثناء معالجة طلبك، جرّب تبعت الرسالة تاني بعد لحظات.",
+            reply_to_message_id=message_id,
+        )
+        return
+
+    queued_files = pending_files_var.get() or []
+
+    if not reply_text and queued_files:
+        reply_text = "تم تجهيز الملفات المطلوبة وبعتّهالك دلوقتي."
+
+    if reply_text:
+        append_memory(chat_id, AGENT_DISPLAY_NAMES[target_agent], reply_text)
+        await send_telegram_text(token, chat_id, reply_text, reply_to_message_id=message_id)
+
+    for file_item in queued_files:
+        await send_chat_action(token, chat_id, "upload_document")
+        await send_telegram_document(
+            token=token,
+            chat_id=chat_id,
+            filename=file_item["filename"],
+            data=file_item["data"],
+            caption=file_item["caption"],
+            reply_to_message_id=message_id,
+        )
+
+
+async def process_voice_message(
+    listener_agent: str,
+    chat_id: int,
+    message_id: int,
+    user_name: str,
+    file_id: str,
+    mime_type: str,
+    reply_target_agent: str | None,
+) -> None:
+    """Download and transcribe a voice note ONCE, then route to the detected agent."""
+    listener_token = AGENT_TOKENS.get(listener_agent)
+    if not listener_token:
+        return
+
+    try:
+        audio_bytes = await download_telegram_file(listener_token, file_id)
+        transcript = await asyncio.to_thread(_transcribe_audio_sync, audio_bytes, mime_type)
+    except Exception as exc:
+        logger.exception("Voice transcription failed: %s", exc)
+        return
+
+    if not transcript:
+        logger.info("Voice note produced empty transcript; ignoring.")
+        return
+
+    logger.info("Transcribed voice note from %s: %s", user_name, transcript)
+
+    # Priority 1: Direct reply to a bot; Priority 2: Agent name in transcribed text
+    target_agent = reply_target_agent or detect_agent_from_text(transcript)
+    if not target_agent:
+        logger.info("No target agent detected in voice transcript.")
+        return
+
+    await process_agent_turn(
+        target_agent=target_agent,
+        chat_id=chat_id,
+        message_id=message_id,
+        user_name=user_name,
+        user_text=transcript,
+    )
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Lifecycle & Endpoints
+# ---------------------------------------------------------------------------
+@app.on_event("startup")
+async def on_startup() -> None:
+    """Cache bot IDs via getMe, load sara_skill.md, and configure Telegram webhooks."""
+    global http_client, SARA_SKILL_TEXT, VOICE_LISTENER_AGENT
+
+    http_client = httpx.AsyncClient(timeout=30.0)
+    SARA_SKILL_TEXT = load_sara_skill()
+
+    BOT_IDS.clear()
+    BOT_ID_TO_AGENT.clear()
+    VOICE_LISTENER_AGENT = None
+
+    for agent_key in AGENT_KEYS:
+        token = AGENT_TOKENS.get(agent_key)
+        if not token:
+            logger.warning("Skipping agent '%s': token environment variable is empty.", agent_key)
+            continue
+
+        # 1. Cache bot_id via getMe
+        try:
+            me_resp = await tg_api_call(token, "getMe")
+            if me_resp.get("ok"):
+                bot_id = me_resp["result"]["id"]
+                bot_username = me_resp["result"].get("username", "")
+                BOT_IDS[agent_key] = bot_id
+                BOT_ID_TO_AGENT[bot_id] = agent_key
+                if VOICE_LISTENER_AGENT is None:
+                    VOICE_LISTENER_AGENT = agent_key
+                logger.info("Cached agent '%s': bot_id=%s (@%s)", agent_key, bot_id, bot_username)
+            else:
+                logger.error("getMe failed for '%s': %s", agent_key, me_resp)
+        except Exception as exc:
+            logger.error("getMe error for '%s': %s", agent_key, exc)
+
+        # 2. Register webhook if RENDER_EXTERNAL_URL is configured
+        if RENDER_EXTERNAL_URL:
+            webhook_url = f"{RENDER_EXTERNAL_URL}/webhook/{agent_key}"
+            try:
+                wh_resp = await tg_api_call(
+                    token,
+                    "setWebhook",
+                    {
+                        "url": webhook_url,
+                        "drop_pending_updates": True,
+                    },
+                )
+                logger.info("setWebhook for '%s' -> %s | result=%s", agent_key, webhook_url, wh_resp)
+            except Exception as exc:
+                logger.error("setWebhook error for '%s': %s", agent_key, exc)
+        else:
+            logger.warning("RENDER_EXTERNAL_URL is not set; skipping setWebhook for '%s'.", agent_key)
+
+    logger.info("Designated single voice listener agent: %s", VOICE_LISTENER_AGENT)
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    """Close shared async HTTP client cleanly."""
+    global http_client
+    if http_client is not None:
+        await http_client.aclose()
+        http_client = None
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def health_check() -> dict[str, Any]:
+    """Health-check endpoint for UptimeRobot / Render."""
+    return {
+        "status": "ok",
+        "active_agents": list(BOT_IDS.keys()),
+        "voice_listener": VOICE_LISTENER_AGENT,
+        "sara_skill_loaded": bool(SARA_SKILL_TEXT),
+    }
+
+
+@app.post("/webhook/{agent_key}")
+async def telegram_webhook(
+    agent_key: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, bool]:
+    """Handle incoming Telegram webhook updates for each of the 5 agents."""
+    if agent_key not in AGENT_KEYS:
+        raise HTTPException(status_code=404, detail="Unknown agent key")
+
+    if not AGENT_TOKENS.get(agent_key):
+        return {"ok": True}
+
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True}
+
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return {"ok": True}
+
+    # Ignore messages from bots (prevents bot-to-bot infinite loops)
+    sender = message.get("from") or {}
+    if sender.get("is_bot") is True:
+        return {"ok": True}
+
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    message_id = message.get("message_id")
+    if chat_id is None or message_id is None:
+        return {"ok": True}
+
+    user_name = (
+        sender.get("first_name")
+        or sender.get("username")
+        or "المستخدم"
+    )
+    reply_target_agent = detect_agent_from_reply(message)
+
+    # ------------------------------------------------------------------
+    # Case 1: Voice Note (handled ONLY ONCE by the designated listener)
+    # ------------------------------------------------------------------
+    voice = message.get("voice") or message.get("audio")
+    if isinstance(voice, dict) and voice.get("file_id"):
+        if agent_key != VOICE_LISTENER_AGENT:
+            return {"ok": True}
+
+        mime_type = voice.get("mime_type") or "audio/ogg"
+        background_tasks.add_task(
+            process_voice_message,
+            listener_agent=agent_key,
+            chat_id=chat_id,
+            message_id=message_id,
+            user_name=user_name,
+            file_id=voice["file_id"],
+            mime_type=mime_type,
+            reply_target_agent=reply_target_agent,
+        )
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Case 2: Text Message (or Caption)
+    # ------------------------------------------------------------------
+    text = (message.get("text") or message.get("caption") or "").strip()
+    if not text:
+        return {"ok": True}
+
+    # Priority 1: Direct Reply to one of our 5 bots
+    if reply_target_agent is not None:
+        target_agent = reply_target_agent
+    else:
+        # Priority 2: Smart Name Mention (Arabic/English, no @username required)
+        target_agent = detect_agent_from_text(text)
+
+    if target_agent != agent_key:
+        return {"ok": True}
+
+    background_tasks.add_task(
+        process_agent_turn,
+        target_agent=target_agent,
+        chat_id=chat_id,
+        message_id=message_id,
+        user_name=user_name,
+        user_text=text,
+    )
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
