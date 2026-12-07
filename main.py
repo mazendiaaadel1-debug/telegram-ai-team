@@ -1299,6 +1299,9 @@ async def health_check() -> dict[str, Any]:
     }
 
 
+OAUTH_STATE_VERIFIERS: dict[str, str] = {}
+
+
 @app.get("/auth/google")
 async def google_oauth_start() -> RedirectResponse:
     """Start Google OAuth 2.0 flow to grant Omar access to Gmail, Calendar, Docs, and Sheets."""
@@ -1318,12 +1321,14 @@ async def google_oauth_start() -> RedirectResponse:
         scopes=GOOGLE_SCOPES,
         redirect_uri=redirect_uri,
     )
-    auth_url, _ = flow.authorization_url(access_type="offline", prompt="consent", include_granted_scopes="true")
+    auth_url, state = flow.authorization_url(access_type="offline", prompt="consent", include_granted_scopes="true")
+    if getattr(flow, "code_verifier", None):
+        OAUTH_STATE_VERIFIERS[state] = flow.code_verifier
     return RedirectResponse(url=auth_url)
 
 
 @app.get("/auth/google/callback")
-async def google_oauth_callback(code: str) -> HTMLResponse:
+async def google_oauth_callback(code: str, state: str = "") -> HTMLResponse:
     """Handle Google OAuth callback and store refresh token."""
     global GOOGLE_REFRESH_TOKEN
     if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
@@ -1342,6 +1347,9 @@ async def google_oauth_callback(code: str) -> HTMLResponse:
         scopes=GOOGLE_SCOPES,
         redirect_uri=redirect_uri,
     )
+    verifier = OAUTH_STATE_VERIFIERS.pop(state, None)
+    if verifier:
+        flow.code_verifier = verifier
     flow.fetch_token(code=code)
     creds = flow.credentials
     if creds.refresh_token:
