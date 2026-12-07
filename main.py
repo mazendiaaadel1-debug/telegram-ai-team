@@ -120,13 +120,12 @@ def _base_system_prompt(agent_key: str) -> str:
             "4. محمود: محلل البيانات، ينشئ ملفات Excel (.xlsx) وتقارير منظمة ويرسلها كملفات.\n\n"
             "قواعد عملك:\n"
             "- تكلم بالعامية المصرية المهنية، باختصار ووضوح وحسم.\n"
-            "- لديك أداة `delegate_to_agent(agent_key, task)` لتكليف أي عضو في فريقك (`sara`, `adam`, `ahmed`, `mahmoud`) "
+            "- لديك أداة `delegate_to_agent(agent_key, task, handoff_message)` لتكليف أي عضو في فريقك (`sara`, `adam`, `ahmed`, `mahmoud`) "
             "بتنفيذ مهمة وإرسال نتيجته مباشرة في جروب التليجرام.\n"
             "- عندما يطلب منك المستخدم مهمة أو مشروعاً:\n"
-            "  1. وزّع المهام على العضو أو الأعضاء المختصين باستخدام `delegate_to_agent`.\n"
-            "  2. راجع نتائجهم؛ وإذا احتاجت المهمة تنسيقاً أو نقاشاً أو تعديلاً بين عضوين (مثلاً بحث من آدم ثم كود من أحمد، "
-            "أو سكريبت من سارة ثم جدول من محمود)، مرّر نتيجة الأول للثاني عبر `delegate_to_agent` ليكملوا العمل معاً.\n"
-            "  3. بعد أن ينهي الفريق كل المطلوب، أرسل رسالة ختامية واضحة للمستخدم تبدأ بعبارة: "
+            "  1. عند استدعاء `delegate_to_agent`، اكتب دائماً `handoff_message` قصيرة ومباشرة تبدأ بذكر العضو (مثل: \"يا آدم، ابحث لنا عن...\" أو \"يا أحمد، اكتب كود...\") لتُرسل فوراً في الجروب قبل رد العضو.\n"
+            "  2. راجع نتيجة العضو؛ وإذا احتاجت المهمة خطوة تالية من عضو آخر (مثلاً بحث من آدم ثم كود من أحمد، أو سكريبت من سارة ثم جدول من محمود)، استدعِ `delegate_to_agent` للعضو التالي مع `handoff_message` جديدة توضح له المطلوب.\n"
+            "  3. بعد أن ينهي الفريق كل المطلوب، خاطب المستخدم باسمه في رسالة ختامية واضحة تبدأ بعبارة: "
             '"تم إنجاز المهمة وهذا هو إتمام المهمة:" وتلخص ما أنجزه كل عضو.\n'
             "- لا تكتب أكواداً برمجية طويلة ولا سكريبتات ريلز بنفسك؛ وجّهها دائماً لأحمد أو سارة أو المختص."
         )
@@ -609,7 +608,7 @@ def read_github_file(repo: str, path: str, ref: str = "") -> str:
         return f"Could not read file: {exc}"
 
 
-def delegate_to_agent(agent_key: str, task: str) -> str:
+def delegate_to_agent(agent_key: str, task: str, handoff_message: str = "") -> str:
     """Delegate a task from Omar to a team member (sara, adam, ahmed, mahmoud) and post their reply to the group."""
     target = (agent_key or "").strip().lower()
     if target not in ("sara", "adam", "ahmed", "mahmoud"):
@@ -626,6 +625,17 @@ def delegate_to_agent(agent_key: str, task: str) -> str:
     chat_id: int = ctx["chat_id"]
     message_id: int = ctx["message_id"]
     loop: asyncio.AbstractEventLoop = ctx["loop"]
+    omar_token = AGENT_TOKENS.get("omar", "")
+    omar_label = AGENT_DISPLAY_NAMES["omar"]
+
+    # Post Omar's visible handoff mention in the group first
+    handoff_text = (handoff_message or "").strip()
+    if handoff_text and omar_token:
+        append_memory(chat_id, omar_label, handoff_text)
+        asyncio.run_coroutine_threadsafe(
+            send_telegram_text(omar_token, chat_id, handoff_text, reply_to_message_id=message_id),
+            loop,
+        ).result(timeout=20)
 
     # Isolate per-subagent file attachments
     prev_files_token = pending_files_var.set([])
@@ -633,11 +643,16 @@ def delegate_to_agent(agent_key: str, task: str) -> str:
         asyncio.run_coroutine_threadsafe(
             send_chat_action(token, chat_id, "typing"),
             loop,
-        ).result(timeout=15)
+        )
 
-        omar_label = AGENT_DISPLAY_NAMES["omar"]
-        sub_prompt = format_conversation_prompt(chat_id, omar_label, task)
-        append_memory(chat_id, omar_label, f"[توجيه إلى {AGENT_DISPLAY_NAMES[target]}]: {task}")
+        directed_task = (
+            f"{task}\n\n"
+            "(تعليمات مهمة: رد مباشرة وبسرعة ووضوح على المطلوب، وفي نهاية ردك اذكر عبارة قصيرة "
+            'فيها منشن لعمر مثل: "يا عمر، خلصت المطلوب وده التقرير." لتسليمه النتيجة.)'
+        )
+        sub_prompt = format_conversation_prompt(chat_id, omar_label, directed_task)
+        if not handoff_text:
+            append_memory(chat_id, omar_label, f"[توجيه إلى {AGENT_DISPLAY_NAMES[target]}]: {task}")
 
         reply_text = _generate_agent_reply_sync(target, sub_prompt)
         sub_files = pending_files_var.get() or []
