@@ -862,6 +862,54 @@ def list_mcp_servers() -> str:
         return f"خطأ في قراءة MCP_SERVERS_JSON: {exc}"
 
 
+def list_mcp_tools(server_url: str) -> str:
+    """Connect to a remote MCP SSE server and list its available tools."""
+    from mcp import ClientSession
+    from mcp.client.sse import sse_client
+
+    async def _run() -> str:
+        async with sse_client(server_url) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                if not result.tools:
+                    return "لا توجد أدوات متاحة في هذا السيرفر."
+                lines = [f"- {t.name}: {t.description or ''}" for t in result.tools]
+                return "\n".join(lines)
+
+    try:
+        return asyncio.run(_run())
+    except Exception as exc:
+        return f"فشل الاتصال بسيرفر MCP ({server_url}): {exc}"
+
+
+def call_mcp_tool(server_url: str, tool_name: str, arguments_json: str = "{}") -> str:
+    """Call a tool on a remote MCP SSE server and return its output."""
+    from mcp import ClientSession
+    from mcp.client.sse import sse_client
+
+    try:
+        args = json.loads(arguments_json) if arguments_json else {}
+    except Exception as exc:
+        return f"arguments_json غير صالح: {exc}"
+
+    async def _run() -> str:
+        async with sse_client(server_url) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                res = await session.call_tool(tool_name, arguments=args)
+                parts = []
+                for item in getattr(res, "content", []) or []:
+                    text = getattr(item, "text", None)
+                    parts.append(text if text is not None else str(item))
+                return "\n".join(parts) if parts else "تم تنفيذ الأداة بدون مخرجات نصية."
+
+    try:
+        return asyncio.run(_run())
+    except Exception as exc:
+        return f"فشل تشغيل الأداة '{tool_name}' على MCP ({server_url}): {exc}"
+
+
 AGENT_TOOLS: dict[str, list[Any]] = {
     "omar": [
         delegate_to_agent,
@@ -873,6 +921,8 @@ AGENT_TOOLS: dict[str, list[Any]] = {
         docs_create_document,
         sheets_upload_last_excel,
         list_mcp_servers,
+        list_mcp_tools,
+        call_mcp_tool,
     ],
     "sara": [],
     "adam": [search_github_repos, read_github_file, install_skill, list_skills, remove_skill],
