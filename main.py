@@ -1392,8 +1392,12 @@ def _transcribe_audio_sync(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     return (response.text or "").strip()
 
 
-def _generate_agent_reply_sync(agent_key: str, prompt: str) -> str:
-    """Run Gemini 2.5 Flash with the agent's system prompt and tools."""
+def _generate_agent_reply_sync(
+    agent_key: str,
+    prompt: str,
+    media_parts: list[Any] | None = None,
+) -> str:
+    """Run Gemini 2.5 Flash with the agent's system prompt, optional media parts, and tools."""
     if genai_client is None:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
@@ -1404,9 +1408,10 @@ def _generate_agent_reply_sync(agent_key: str, prompt: str) -> str:
     if tools:
         config_kwargs["tools"] = tools
 
+    contents: Any = [prompt, *media_parts] if media_parts else prompt
     response = genai_client.models.generate_content(
         model=GEMINI_MODEL,
-        contents=prompt,
+        contents=contents,
         config=types.GenerateContentConfig(**config_kwargs),
     )
     return (response.text or "").strip()
@@ -1418,6 +1423,9 @@ async def process_agent_turn(
     message_id: int,
     user_name: str,
     user_text: str,
+    file_id: str | None = None,
+    mime_type: str | None = None,
+    file_name: str | None = None,
 ) -> None:
     """Execute one complete agent turn with isolated ContextVar file queue."""
     token = AGENT_TOKENS.get(target_agent)
@@ -1438,12 +1446,25 @@ async def process_agent_turn(
 
     await send_chat_action(token, chat_id, "typing")
 
-    update_project_context(chat_id, user_text)
-    prompt = format_conversation_prompt(chat_id, user_name, user_text)
-    append_memory(chat_id, user_name, user_text)
+    media_parts: list[Any] = []
+    effective_text = user_text
+    if file_id and mime_type:
+        try:
+            raw_bytes = await download_telegram_file(token, file_id)
+            if mime_type.startswith("text/") or mime_type in ("application/json", "application/csv"):
+                decoded = raw_bytes.decode("utf-8", errors="replace")[:15000]
+                effective_text = f"{user_text}\n\n[محتوى الملف {file_name or ''}]:\n{decoded}"
+            else:
+                media_parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+        except Exception as exc:
+            logger.warning("Failed to download attachment '%s': %s", file_id, exc)
+
+    update_project_context(chat_id, effective_text)
+    prompt = format_conversation_prompt(chat_id, user_name, effective_text)
+    append_memory(chat_id, user_name, effective_text)
 
     try:
-        reply_text = await asyncio.to_thread(_generate_agent_reply_sync, target_agent, prompt)
+        reply_text = await asyncio.to_thread(_generate_agent_reply_sync, target_agent, prompt, media_parts or None)
     except Exception as exc:
         logger.exception("Gemini generation error for agent '%s': %s", target_agent, exc)
         await send_telegram_text(
@@ -1741,9 +1762,51 @@ async def telegram_webhook(
         return {"ok": True}
 
     # ------------------------------------------------------------------
-    # Case 2: Text Message (or Caption)
+    # Case 2: Photo or Document (with optional caption)
     # ------------------------------------------------------------------
-    text = (message.get("text") or message.get("caption") or "").strip()
+    photos = message.get("photo")
+    doc = message.get("document")
+    caption = (message.get("caption") or "").strip()
+    if isinstance(photos, list) and photos:
+        best_photo = photos[-1]
+        file_id = best_photo.get("file_id")
+        target_agent = reply_target_agent or detect_agent_from_text(caption) or "omar"
+        if target_agent != agent_key or not file_id:
+            return {"ok": True}
+        background_tasks.add_task(
+            process_agent_turn,
+            target_agent=target_agent,
+            chat_id=chat_id,
+            message_id=message_id,
+            user_name=user_name,
+            user_text=caption or "حلل هذه الصورة واشرح ما فيها.",
+            file_id=file_id,
+            mime_type="image/jpeg",
+            file_name="photo.jpg",
+        )
+        return {"ok": True}
+
+    if isinstance(doc, dict) and doc.get("file_id"):
+        target_agent = reply_target_agent or detect_agent_from_text(caption) or "omar"
+        if target_agent != agent_key:
+            return {"ok": True}
+        background_tasks.add_task(
+            process_agent_turn,
+            target_agent=target_agent,
+            chat_id=chat_id,
+            message_id=message_id,
+            user_name=user_name,
+            user_text=caption or f"حلل هذا الملف ({doc.get('file_name', 'document')}).",
+            file_id=doc["file_id"],
+            mime_type=doc.get("mime_type") or "application/octet-stream",
+            file_name=doc.get("file_name") or "document",
+        )
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Case 3: Text Message
+    # ------------------------------------------------------------------
+    text = (message.get("text") or "").strip()
     if not text:
         return {"ok": True}
 
