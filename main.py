@@ -1507,6 +1507,7 @@ async def process_agent_turn(
     file_id: str | None = None,
     mime_type: str | None = None,
     file_name: str | None = None,
+    team_address: bool = False,
 ) -> None:
     """Execute one complete agent turn with isolated ContextVar file queue."""
     token = AGENT_TOKENS.get(target_agent)
@@ -1540,8 +1541,15 @@ async def process_agent_turn(
         except Exception as exc:
             logger.warning("Failed to download attachment '%s': %s", file_id, exc)
 
-    update_project_context(chat_id, effective_text)
+    if not (team_address and not looks_like_task(effective_text)):
+        update_project_context(chat_id, effective_text)  # casual team-wide chatter must not replace the project goal
     prompt = format_conversation_prompt(chat_id, user_name, effective_text)
+    if team_address:
+        prompt += (
+            f"\n\n(ملاحظة: {user_name} بيكلم الفريق كله بصيغة جماعية، مش بيناديك إنت بس. "
+            "لو الطلب في تخصص زميل وزّعه عليه بـ delegate_to_agent، ولو مجرد كلام أو سلام أو سؤال عام "
+            "رد باختصار وبشكل ودود، وزمايلك ممكن يضيفوا كمان.)"
+        )
     append_memory(chat_id, user_name, effective_text)
 
     try:
@@ -1775,21 +1783,27 @@ def _team_chat_models() -> list[str]:
     return list(dict.fromkeys(m for m in ordered if m))
 
 
-def _team_system_prompt(agent_key: str) -> str:
+def _team_system_prompt(agent_key: str, direct: bool = False) -> str:
     me = TEAM_SHORT_NAMES[agent_key]
     others = "، ".join(n for k, n in TEAM_SHORT_NAMES.items() if k != agent_key)
+    if direct:
+        situation = "صاحب المشروع لسه كلّم الفريق كله وانت بترد عليه كواحد من الفريق."
+    else:
+        situation = (
+            "الوقت دلوقتي هادي ومفيش مهمة مطلوبة، فبتتكلموا مع بعض زي فريق حقيقي بيطوّر مشروع: "
+            "بتناقشوا مشاكل، بتقترحوا حلول، وبتختلفوا بأدب."
+        )
     return (
         f'أنت "{me}"، {TEAM_ROLES[agent_key]}. أنت في جروب شغل داخلي على تليجرام مع زمايلك: {others}، '
-        "وصاحب المشروع (المستخدم) موجود في الجروب برضه. الوقت دلوقتي هادي ومفيش مهمة مطلوبة، "
-        "فبتتكلموا مع بعض زي فريق حقيقي بيطوّر مشروع: بتناقشوا مشاكل، بتقترحوا حلول، وبتختلفوا بأدب.\\n\\n"
-        "قواعد الرسالة:\\n"
-        "- رسالة واحدة قصيرة (جملة لـ3 جمل) بعامية مصرية طبيعية، من غير عناوين أو قوائم، وإيموجي واحد على الأكثر وبالنادر.\\n"
-        "- اتكلم في موضوع حقيقي ومفيد للمشروع، وكمّل الموضوع الحالي بدل ما تغيّره فجأة.\\n"
+        f"وصاحب المشروع (المستخدم) موجود في الجروب برضه. {situation}\n\n"
+        "قواعد الرسالة:\n"
+        "- رسالة واحدة قصيرة (جملة لـ3 جمل) بعامية مصرية طبيعية، من غير عناوين أو قوائم، وإيموجي واحد على الأكثر وبالنادر.\n"
+        "- اتكلم في موضوع حقيقي ومفيد للمشروع، وكمّل الموضوع الحالي بدل ما تغيّره فجأة.\n"
         "- ناقش بذكاء: اقترح حل محدد، اعترض بأدب لو شايف غلط، اسأل زميل سؤال محدد بالاسم، أو ضيف معلومة مفيدة. "
-        "ممنوع المجاملات الفاضية والتكرار.\\n"
-        "- دي مجرد مناقشة وأفكار: ممنوع تدّعي إنك نفذت أو خلصت حاجة، وممنوع تخترع أرقام أو إنجازات أو روابط.\\n"
-        "- لو مفيش حاجة مفيدة تضيفها دلوقتي اكتب كلمة واحدة بس: SKIP\\n"
-        "- لو النقاش وصل لاتفاق أو خلص، اختم رسالتك بكلمة END في آخر سطر.\\n"
+        "ممنوع المجاملات الفاضية والتكرار.\n"
+        "- دي مجرد مناقشة وأفكار: ممنوع تدّعي إنك نفذت أو خلصت حاجة، وممنوع تخترع أرقام أو إنجازات أو روابط.\n"
+        "- لو مفيش حاجة مفيدة تضيفها دلوقتي اكتب كلمة واحدة بس: SKIP\n"
+        "- لو النقاش وصل لاتفاق أو خلص، اختم رسالتك بكلمة END في آخر سطر.\n"
         "- اكتب الرسالة نفسها بس، من غير اسمك في الأول."
     )
 
@@ -1816,11 +1830,11 @@ def _team_user_prompt(chat_id: int, agent_key: str, opener: bool, seed: str) -> 
     return "\n".join(parts)
 
 
-def _generate_chat_line_sync(agent_key: str, prompt: str) -> str:
+def _generate_chat_line_sync(agent_key: str, prompt: str, direct: bool = False) -> str:
     response = _generate_with_fallback(
         prompt,
         types.GenerateContentConfig(
-            system_instruction=_team_system_prompt(agent_key),
+            system_instruction=_team_system_prompt(agent_key, direct),
             temperature=1.0,
             max_output_tokens=900,
         ),
@@ -1948,6 +1962,84 @@ async def team_chat_scheduler() -> None:
         except Exception as exc:
             logger.exception("Team chat scheduler error: %s", exc)
             await asyncio.sleep(60)
+
+
+
+GROUP_ADDRESS_WORDS = (
+    "شباب|جماعة|جماعه|رجالة|رجاله|رجال|فريق|ناس|بشمهندسين|مهندسين|أساتذة|اساتذة|أصحاب|اصحاب|"
+    "حبايبي|عيال|إخواتي|اخواتي|اخواني|إخواني|صحاب|بنات|ولاد|كلكم|جماعتنا"
+)
+GROUP_BARE_WORDS = "شباب|جماعة|جماعه|رجالة|رجاله"
+GROUP_ADDRESS_RE = re.compile(
+    rf"(?:\bيا\s+(?:{GROUP_ADDRESS_WORDS})\b)"
+    rf"|(?:^\s*(?:{GROUP_BARE_WORDS})\b)"
+    r"|(?:\b(?:hey|hi|hello|ok)\s+(?:guys|team|everyone|folks)\b)|(?:\b(?:guys|everyone|folks)\b)",
+    re.IGNORECASE,
+)
+GROUP_ADDRESS_TAIL_RE = re.compile(rf"\b(?:{GROUP_BARE_WORDS})\s*[!؟?.,،]*\s*$")
+TASK_HINTS = (
+    "اعمل", "اعملي", "اكتب", "اكتبي", "ابعت", "ابعتي", "صمم", "صمّم", "ابحث", "دور", "جهز", "جهّز",
+    "عايز", "عايزه", "عايزة", "محتاج", "محتاجة", "حلل", "رتب", "ساعد", "كود", "صفحة", "موقع", "اكسيل",
+    "إكسيل", "جدول", "تقرير", "بوست", "ريلز", "فيديو", "خطة", "سكريبت", "نفذ", "نفّذ", "راجع", "صلح", "صلّح",
+)
+
+
+def is_group_address(text: str) -> bool:
+    """True when the user talks to the whole team ('يا شباب', 'يا جماعة', ...) instead of naming an agent."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(GROUP_ADDRESS_RE.search(cleaned) or GROUP_ADDRESS_TAIL_RE.search(cleaned))
+
+
+def looks_like_task(text: str) -> bool:
+    return any(hint in (text or "") for hint in TASK_HINTS)
+
+
+def group_address_lead() -> str | None:
+    """The agent who answers when the whole team is addressed (the manager, else the first live bot)."""
+    if AGENT_TOKENS.get("omar"):
+        return "omar"
+    return VOICE_LISTENER_AGENT
+
+
+async def team_chime_in(chat_id: int, message_id: int, user_name: str, user_text: str, exclude: str) -> None:
+    """After the lead answers a casual team-wide message, one or two colleagues add a short, natural reaction."""
+    others = [k for k in AGENT_KEYS if k != exclude and AGENT_TOKENS.get(k) and k in BOT_IDS]
+    if not others:
+        return
+    chosen = random.sample(others, k=min(len(others), random.choice([1, 2])))
+    for agent in chosen:
+        await asyncio.sleep(random.uniform(4, 9))
+        history = list(get_chat_history(chat_id))[-8:]
+        lines = [f"- {t['sender']}: {t['text'][:300]}" for t in history]
+        prompt = (
+            ("آخر الكلام في الجروب:\n" + "\n".join(lines) + "\n\n" if lines else "")
+            + f"{user_name} كلّم الفريق كله وقال: «{user_text[:500]}»\n"
+            "ردّ عليه كواحد من الفريق بشكل قصير وطبيعي من وجهة نظر تخصصك (أو تفاعل ودود لو كلامه عادي). "
+            "لو زميلك ردّ بالفعل ومعندكش جديد تضيفه اكتب SKIP."
+        )
+        try:
+            raw = await asyncio.to_thread(_generate_chat_line_sync, agent, prompt, True)
+        except Exception as exc:
+            logger.warning("Team chime-in generation failed (%s): %s", agent, exc)
+            continue
+        message, _ = _parse_chat_line(raw)
+        if not message:
+            continue
+        token = AGENT_TOKENS[agent]
+        await send_chat_action(token, chat_id, "typing")
+        await asyncio.sleep(min(10.0, 2.0 + len(message) / 20.0))
+        try:
+            await tg_api_call(
+                token,
+                "sendMessage",
+                {"chat_id": chat_id, "text": message, "reply_to_message_id": message_id},
+            )
+        except Exception as exc:
+            logger.warning("Team chime-in send failed (%s): %s", agent, exc)
+            continue
+        append_memory(chat_id, AGENT_DISPLAY_NAMES[agent], message)
 
 
 def parse_team_chat_command(text: str) -> str | None:
@@ -2272,6 +2364,24 @@ async def telegram_webhook(
     else:
         # Priority 2: Smart Name Mention (Arabic/English, no @username required)
         target_agent = detect_agent_from_text(text)
+
+    # Priority 3: the whole team is addressed ("يا شباب", "يا جماعة", ...): the lead answers, colleagues may chime in
+    if target_agent is None and chat.get("type") in ("group", "supergroup") and is_group_address(text):
+        lead = group_address_lead()
+        if lead != agent_key:
+            return {"ok": True}
+        background_tasks.add_task(
+            process_agent_turn,
+            target_agent=lead,
+            chat_id=chat_id,
+            message_id=message_id,
+            user_name=user_name,
+            user_text=text,
+            team_address=True,
+        )
+        if not looks_like_task(text):
+            background_tasks.add_task(team_chime_in, chat_id, message_id, user_name, text, lead)
+        return {"ok": True}
 
     if target_agent != agent_key:
         return {"ok": True}
