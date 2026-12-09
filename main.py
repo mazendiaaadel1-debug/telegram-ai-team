@@ -5,8 +5,11 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
 from collections import deque
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -74,6 +77,17 @@ DB_PATH = os.getenv("DB_PATH", str(Path(__file__).resolve().parent / "memory.db"
 GITHUB_REPO = os.getenv("GITHUB_REPO", "mazendiaaadel1-debug/telegram-ai-team").strip()
 SKILLS_BRANCH = "skills"
 MAX_SKILL_CHARS = 30000
+
+# Living-team idle chat (agents talk to each other in the group while waiting for tasks)
+TEAM_CHAT_DEFAULT_ON = os.getenv("TEAM_CHAT_DEFAULT", "on").strip().lower() not in ("off", "0", "false", "no")
+TEAM_CHAT_MODEL = os.getenv("TEAM_CHAT_MODEL", "gemini-2.5-flash-lite").strip() or "gemini-2.5-flash-lite"
+TEAM_CHAT_MIN_GAP_MIN = int(os.getenv("TEAM_CHAT_MIN_GAP_MIN", "45"))
+TEAM_CHAT_MAX_GAP_MIN = int(os.getenv("TEAM_CHAT_MAX_GAP_MIN", "120"))
+TEAM_CHAT_DAILY_CAP = int(os.getenv("TEAM_CHAT_DAILY_CAP", "24"))
+TEAM_CHAT_QUIET_START = int(os.getenv("TEAM_CHAT_QUIET_START", "0"))  # Cairo hour, inclusive
+TEAM_CHAT_QUIET_END = int(os.getenv("TEAM_CHAT_QUIET_END", "9"))  # Cairo hour, exclusive
+TEAM_CHAT_HUMAN_QUIET_SEC = int(os.getenv("TEAM_CHAT_HUMAN_QUIET_SEC", "240"))
+TEAM_CHAT_PAUSE_AFTER_DAYS = int(os.getenv("TEAM_CHAT_PAUSE_AFTER_DAYS", "3"))
 
 AGENT_KEYS = ["omar", "sara", "adam", "ahmed", "mahmoud"]
 
@@ -230,6 +244,19 @@ def _base_system_prompt(agent_key: str) -> str:
     raise ValueError(f"Unknown agent key: {agent_key}")
 
 
+THINKING_GUIDELINES = (
+    "\n\n=== أسلوب التفكير (مهم جداً) ===\n"
+    "- قبل ما ترد: افهم الطلب الحقيقي ورا الكلام، وحدد الناتج المطلوب بالظبط وليه محتاجه.\n"
+    "- لو ناقصك معلومة بتغيّر النتيجة جداً، اسأل سؤال واحد محدد؛ غير كده افترض أنسب افتراض وقوله في سطر وكمّل.\n"
+    "- ادّي إجابة محددة وقابلة للتنفيذ: خطوات، أرقام، أمثلة، قرارات. ممنوع الكلام العام والحشو.\n"
+    "- لا تخترع معلومات أو أرقام أو روابط. لو مش متأكد قول كده بصراحة، واستخدم الأدوات المتاحة بدل التخمين.\n"
+    "- راجع إجابتك قبل الإرسال: هل بتحل المطلوب فعلاً؟ فيها تناقض؟ الحسابات والكود صح؟\n"
+    "- لو الطلب فيه مشكلة أو فيه حل أحسن، اعترض بأدب وقدّم البديل مع السبب.\n"
+    "- ابدأ بالنتيجة، وبعدها التفاصيل لو لازم، وخليك مختصر.\n"
+    "- لو زمايلك ناقشوا حاجة في الجروب (ظاهرة في سجل المحادثة أو ملاحظات الفريق)، ابني عليها ومتكررهاش."
+)
+
+
 def get_system_prompt(agent_key: str) -> str:
     """Base prompt + every skill installed for this agent (and for 'all')."""
     prompt = _base_system_prompt(agent_key)
@@ -242,6 +269,10 @@ def get_system_prompt(agent_key: str) -> str:
             "\n\n=== مهارات (Skills) إضافية مثبتة لك — التزم بها عند الحاجة ===\n\n"
             + "\n\n".join(blocks)
         )
+    prompt += THINKING_GUIDELINES
+    notes = get_team_notes_text(None)
+    if notes:
+        prompt += "\n\n" + notes
     return prompt
 
 
@@ -1287,6 +1318,17 @@ def _init_db() -> None:
             "text TEXT NOT NULL)"
         )
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS team_notes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "chat_id INTEGER NOT NULL, "
+            "note TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS team_chat_state ("
+            "chat_id INTEGER PRIMARY KEY, "
+            "enabled INTEGER NOT NULL)"
+        )
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS project_context ("
             "chat_id INTEGER PRIMARY KEY, "
             "context TEXT NOT NULL)"
@@ -1398,14 +1440,15 @@ def _transcribe_audio_sync(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     return (response.text or "").strip()
 
 
-def _generate_with_fallback(contents: Any, config: Any) -> Any:
+def _generate_with_fallback(contents: Any, config: Any, models: list[str] | None = None) -> Any:
     """generate_content with retries on 503/429 and automatic fallback to backup models."""
     import time
 
     if genai_client is None:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-    models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
+    if models is None:
+        models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
     last_exc: Exception | None = None
     for index, model in enumerate(models):
         attempts = 3 if index == 0 else 2
@@ -1593,10 +1636,363 @@ async def process_voice_message(
 # ---------------------------------------------------------------------------
 # FastAPI Lifecycle & Endpoints
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Living team: agents chat with each other in the group while idle
+# ---------------------------------------------------------------------------
+TEAM_SHORT_NAMES = {"omar": "عمر", "sara": "سارة", "adam": "آدم", "ahmed": "أحمد", "mahmoud": "محمود"}
+TEAM_ROLES = {
+    "omar": "المدير والمنسق، حاسم ومنظم وبيسأل أسئلة صح عن الأولويات والجودة",
+    "sara": "مسؤولة السوشيال ميديا والمحتوى، مبدعة وبتفكر في الجمهور والتفاعل",
+    "adam": "الباحث التقني R&D، فضولي وبيجيب أدوات ومكتبات وأفكار جديدة ويقارن بينها",
+    "ahmed": "المبرمج ومطور الويب، عملي وبيفكر في الأخطاء والأداء وسهولة التنفيذ",
+    "mahmoud": "محلل البيانات والتقارير، دقيق وبيفكر بالأرقام والتنظيم والتكلفة",
+}
+TEAM_TOPIC_SEEDS = [
+    "مشكلة واقعية ممكن تواجهنا في المشروع الحالي وإزاي نحلها",
+    "فكرة لتحسين طريقة شغلنا مع بعض كفريق",
+    "تحسين محتوى الصفحات أو الريلز اللي بنشتغل عليها",
+    "أداة أو مكتبة ممكن تسهّل علينا شغل معين",
+    "نقطة ضعف في آخر حاجة اتعملت وإزاي نقويها",
+    "أولويات الأسبوع الجاي وإيه الأهم نبدأ بيه",
+    "فكرة تقلل التكلفة أو الوقت في حاجة بنكررها",
+]
+
+TEAM_GROUPS: set[int] = set()
+TEAM_ENABLED: dict[int, bool] = {}
+LAST_HUMAN_TS: dict[int, float] = {}
+NEXT_SESSION_AT: dict[int, float] = {}
+IDLE_COUNT: dict[tuple[int, str], int] = {}
+FORCE_SESSION: set[int] = set()
+team_chat_task: asyncio.Task[Any] | None = None
+
+try:
+    from zoneinfo import ZoneInfo
+
+    CAIRO_TZ: Any = ZoneInfo("Africa/Cairo")
+except Exception:  # tzdata missing
+    CAIRO_TZ = timezone(timedelta(hours=2))
+
+
+def _cairo_now() -> datetime:
+    return datetime.now(CAIRO_TZ)
+
+
+def _is_quiet_hour(now: datetime | None = None) -> bool:
+    hour = (now or _cairo_now()).hour
+    start, end = TEAM_CHAT_QUIET_START, TEAM_CHAT_QUIET_END
+    if start == end:
+        return False
+    return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
+def _team_enabled(chat_id: int) -> bool:
+    return TEAM_ENABLED.get(chat_id, TEAM_CHAT_DEFAULT_ON)
+
+
+def _set_team_enabled(chat_id: int, value: bool) -> None:
+    TEAM_ENABLED[chat_id] = value
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO team_chat_state (chat_id, enabled) VALUES (?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET enabled = excluded.enabled",
+                (chat_id, 1 if value else 0),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Failed to save team_chat_state: %s", exc)
+
+
+def _schedule_next_session(chat_id: int, extra_sec: float = 0.0) -> None:
+    gap = random.uniform(TEAM_CHAT_MIN_GAP_MIN, max(TEAM_CHAT_MIN_GAP_MIN, TEAM_CHAT_MAX_GAP_MIN)) * 60
+    NEXT_SESSION_AT[chat_id] = time.time() + gap + extra_sec
+
+
+def note_group_activity(chat: dict[str, Any], from_human: bool) -> None:
+    """Remember group chats and when a human last wrote in them (private chats are ignored)."""
+    chat_id = chat.get("id")
+    if chat_id is None or chat.get("type") not in ("group", "supergroup"):
+        return
+    if chat_id not in TEAM_GROUPS:
+        TEAM_GROUPS.add(chat_id)
+        _schedule_next_session(chat_id)
+    if from_human:
+        LAST_HUMAN_TS[chat_id] = time.time()
+
+
+def load_team_chat_state() -> None:
+    """Restore known groups and on/off flags from SQLite after a restart."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            for (chat_id,) in conn.execute("SELECT DISTINCT chat_id FROM chat_memory WHERE chat_id < 0"):
+                TEAM_GROUPS.add(chat_id)
+            for chat_id, enabled in conn.execute("SELECT chat_id, enabled FROM team_chat_state"):
+                TEAM_ENABLED[chat_id] = bool(enabled)
+    except Exception as exc:
+        logger.warning("Failed to load team chat state: %s", exc)
+    now = time.time()
+    for chat_id in TEAM_GROUPS:
+        LAST_HUMAN_TS.setdefault(chat_id, now)  # assume recent activity so the pause timer starts fresh
+        if chat_id not in NEXT_SESSION_AT:
+            _schedule_next_session(chat_id, extra_sec=120)
+
+
+def get_team_notes_text(chat_id: int | None) -> str:
+    """Latest shared team notes (decisions, open problems, ideas) for prompts."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            if chat_id is None:
+                rows = conn.execute("SELECT note FROM team_notes ORDER BY id DESC LIMIT 8").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT note FROM team_notes WHERE chat_id = ? ORDER BY id DESC LIMIT 8", (chat_id,)
+                ).fetchall()
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    return "📝 ملاحظات الفريق من نقاشاتكم الأخيرة (ابني عليها):\n" + "\n".join(f"- {r[0]}" for r in reversed(rows))
+
+
+def _save_team_notes(chat_id: int, notes: list[str]) -> None:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            for note in notes:
+                conn.execute("INSERT INTO team_notes (chat_id, note) VALUES (?, ?)", (chat_id, note[:300]))
+            conn.execute(
+                "DELETE FROM team_notes WHERE chat_id = ? AND id NOT IN "
+                "(SELECT id FROM team_notes WHERE chat_id = ? ORDER BY id DESC LIMIT 30)",
+                (chat_id, chat_id),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Failed to save team notes: %s", exc)
+
+
+def _team_chat_models() -> list[str]:
+    ordered = [TEAM_CHAT_MODEL, GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]
+    return list(dict.fromkeys(m for m in ordered if m))
+
+
+def _team_system_prompt(agent_key: str) -> str:
+    me = TEAM_SHORT_NAMES[agent_key]
+    others = "، ".join(n for k, n in TEAM_SHORT_NAMES.items() if k != agent_key)
+    return (
+        f'أنت "{me}"، {TEAM_ROLES[agent_key]}. أنت في جروب شغل داخلي على تليجرام مع زمايلك: {others}، '
+        "وصاحب المشروع (المستخدم) موجود في الجروب برضه. الوقت دلوقتي هادي ومفيش مهمة مطلوبة، "
+        "فبتتكلموا مع بعض زي فريق حقيقي بيطوّر مشروع: بتناقشوا مشاكل، بتقترحوا حلول، وبتختلفوا بأدب.\\n\\n"
+        "قواعد الرسالة:\\n"
+        "- رسالة واحدة قصيرة (جملة لـ3 جمل) بعامية مصرية طبيعية، من غير عناوين أو قوائم، وإيموجي واحد على الأكثر وبالنادر.\\n"
+        "- اتكلم في موضوع حقيقي ومفيد للمشروع، وكمّل الموضوع الحالي بدل ما تغيّره فجأة.\\n"
+        "- ناقش بذكاء: اقترح حل محدد، اعترض بأدب لو شايف غلط، اسأل زميل سؤال محدد بالاسم، أو ضيف معلومة مفيدة. "
+        "ممنوع المجاملات الفاضية والتكرار.\\n"
+        "- دي مجرد مناقشة وأفكار: ممنوع تدّعي إنك نفذت أو خلصت حاجة، وممنوع تخترع أرقام أو إنجازات أو روابط.\\n"
+        "- لو مفيش حاجة مفيدة تضيفها دلوقتي اكتب كلمة واحدة بس: SKIP\\n"
+        "- لو النقاش وصل لاتفاق أو خلص، اختم رسالتك بكلمة END في آخر سطر.\\n"
+        "- اكتب الرسالة نفسها بس، من غير اسمك في الأول."
+    )
+
+
+def _team_user_prompt(chat_id: int, agent_key: str, opener: bool, seed: str) -> str:
+    parts: list[str] = []
+    pinned = CHAT_PROJECT_CONTEXT.get(chat_id)
+    if pinned:
+        parts.append(f"📌 المشروع/الهدف الحالي:\n{pinned}\n")
+    notes = get_team_notes_text(chat_id)
+    if notes:
+        parts.append(notes + "\n")
+    history = list(get_chat_history(chat_id))[-14:]
+    if history:
+        parts.append("آخر الكلام في الجروب:")
+        parts.extend(f"- {t['sender']}: {t['text'][:400]}" for t in history)
+        parts.append("")
+    if opener:
+        parts.append(
+            f"ابدأ نقاش جديد مفيد مع زمايلك. فكرة للبداية (غيّرها لو في حاجة أنسب من سياق المشروع): {seed}"
+        )
+    else:
+        parts.append("ردّ على آخر رسالة في النقاش وكمّل الموضوع.")
+    return "\n".join(parts)
+
+
+def _generate_chat_line_sync(agent_key: str, prompt: str) -> str:
+    response = _generate_with_fallback(
+        prompt,
+        types.GenerateContentConfig(
+            system_instruction=_team_system_prompt(agent_key),
+            temperature=1.0,
+            max_output_tokens=900,
+        ),
+        models=_team_chat_models(),
+    )
+    return (response.text or "").strip()
+
+
+def _summarize_team_notes_sync(transcript: str) -> list[str]:
+    response = _generate_with_fallback(
+        "من النقاش ده بين أعضاء فريق، استخرج حتى 3 ملاحظات قصيرة جداً (سطر لكل ملاحظة) عن قرار اتفقوا عليه "
+        "أو مشكلة لسه مفتوحة أو فكرة مفيدة. اكتب الملاحظات بس، سطر لكل واحدة، من غير ترقيم. "
+        "لو مفيش حاجة مفيدة اكتب: NONE\n\n" + transcript,
+        types.GenerateContentConfig(temperature=0.2, max_output_tokens=400),
+        models=_team_chat_models(),
+    )
+    out = (response.text or "").strip()
+    if not out or out.upper().startswith("NONE"):
+        return []
+    lines = [re.sub(r"^[-•*\d.\s]+", "", ln).strip() for ln in out.splitlines()]
+    return [ln for ln in lines if len(ln) > 6][:3]
+
+
+def _parse_chat_line(raw: str) -> tuple[str, bool]:
+    """Return (message, should_end). Empty message means the agent chose to skip."""
+    text = (raw or "").strip()
+    if not text or text.upper().startswith("SKIP"):
+        return "", False
+    ends = bool(re.search(r"\bEND\b\s*$", text))
+    text = re.sub(r"\bEND\b\s*$", "", text).strip()
+    text = re.sub(r"^\s*[\"“]?(عمر|سارة|آدم|أحمد|محمود)\s*[:：]\s*", "", text).strip()
+    return text[:700], ends
+
+
+async def run_team_chat_session(chat_id: int) -> int:
+    """One short idle conversation. Returns the number of messages sent."""
+    started = time.time()
+    turns = random.randint(3, 6)
+    candidates = [k for k in AGENT_KEYS if AGENT_TOKENS.get(k) and k in BOT_IDS]
+    if len(candidates) < 2:
+        return 0
+    seed = random.choice(TEAM_TOPIC_SEEDS)
+    last_speaker: str | None = None
+    sent = 0
+    transcript: list[str] = []
+    skips = 0
+
+    for turn in range(turns):
+        today = _cairo_now().strftime("%Y-%m-%d")
+        if IDLE_COUNT.get((chat_id, today), 0) >= TEAM_CHAT_DAILY_CAP:
+            break
+        if LAST_HUMAN_TS.get(chat_id, 0) > started:  # someone wrote: stop and let real work have priority
+            logger.info("Team chat in %s interrupted by a human message.", chat_id)
+            break
+        pool = [k for k in candidates if k != last_speaker]
+        agent = random.choice(pool)
+        prompt = _team_user_prompt(chat_id, agent, opener=(sent == 0), seed=seed)
+        try:
+            raw = await asyncio.to_thread(_generate_chat_line_sync, agent, prompt)
+        except Exception as exc:
+            logger.warning("Team chat generation failed (%s): %s", agent, exc)
+            break
+        message, ends = _parse_chat_line(raw)
+        if not message:
+            skips += 1
+            last_speaker = agent
+            if skips >= 2:
+                break
+            continue
+
+        token = AGENT_TOKENS[agent]
+        await send_chat_action(token, chat_id, "typing")
+        await asyncio.sleep(min(14.0, 3.0 + len(message) / 18.0 + random.uniform(0, 3)))
+        if LAST_HUMAN_TS.get(chat_id, 0) > started:
+            break
+        try:
+            await tg_api_call(token, "sendMessage", {"chat_id": chat_id, "text": message})
+        except Exception as exc:
+            logger.warning("Team chat send failed (%s): %s", agent, exc)
+            break
+        append_memory(chat_id, AGENT_DISPLAY_NAMES[agent], message)
+        transcript.append(f"{TEAM_SHORT_NAMES[agent]}: {message}")
+        IDLE_COUNT[(chat_id, today)] = IDLE_COUNT.get((chat_id, today), 0) + 1
+        sent += 1
+        last_speaker = agent
+        if ends:
+            break
+        await asyncio.sleep(random.uniform(5, 20))
+
+    if sent >= 2:
+        try:
+            notes = await asyncio.to_thread(_summarize_team_notes_sync, "\n".join(transcript))
+            if notes:
+                _save_team_notes(chat_id, notes)
+        except Exception as exc:
+            logger.debug("Team notes summarization skipped: %s", exc)
+    return sent
+
+
+async def team_chat_scheduler() -> None:
+    """Background loop that wakes agents up to chat when the group is quiet."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            await asyncio.sleep(30)
+            now = time.time()
+            for chat_id in list(TEAM_GROUPS):
+                forced = chat_id in FORCE_SESSION
+                if not forced:
+                    if not _team_enabled(chat_id) or now < NEXT_SESSION_AT.get(chat_id, 0):
+                        continue
+                    if _is_quiet_hour():
+                        continue
+                    last_human = LAST_HUMAN_TS.get(chat_id, now)
+                    if now - last_human < TEAM_CHAT_HUMAN_QUIET_SEC:
+                        continue
+                    if now - last_human > TEAM_CHAT_PAUSE_AFTER_DAYS * 86400:
+                        continue  # nobody has written for days: save quota until someone does
+                FORCE_SESSION.discard(chat_id)
+                sent = await run_team_chat_session(chat_id)
+                logger.info("Team chat session in %s sent %d message(s).", chat_id, sent)
+                _schedule_next_session(chat_id, extra_sec=0 if sent else 1800)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Team chat scheduler error: %s", exc)
+            await asyncio.sleep(60)
+
+
+def parse_team_chat_command(text: str) -> str | None:
+    match = re.match(r"^/teamchat(?:@\w+)?(?:\s+(\w+))?\s*$", (text or "").strip(), flags=re.IGNORECASE)
+    if not match:
+        return None
+    return (match.group(1) or "status").lower()
+
+
+async def handle_team_chat_command(chat_id: int, message_id: int, action: str, is_group: bool) -> None:
+    token = AGENT_TOKENS.get(VOICE_LISTENER_AGENT or "omar") or ""
+    if not token:
+        return
+    if not is_group:
+        await send_telegram_text(token, chat_id, "أمر /teamchat بيشتغل في الجروب بس.", reply_to_message_id=message_id)
+        return
+    if chat_id not in TEAM_GROUPS:
+        TEAM_GROUPS.add(chat_id)
+        _schedule_next_session(chat_id)
+    if action == "on":
+        _set_team_enabled(chat_id, True)
+        _schedule_next_session(chat_id)
+        reply = "تمام، الفريق هيدردش مع بعض لما الجروب يهدى."
+    elif action == "off":
+        _set_team_enabled(chat_id, False)
+        reply = "تمام، وقفت دردشة الفريق. ارجّعها بـ /teamchat on"
+    elif action == "now":
+        FORCE_SESSION.add(chat_id)
+        reply = "ماشي، الفريق هيبدأ يدردش دلوقتي."
+    else:
+        wait_min = max(0, int((NEXT_SESSION_AT.get(chat_id, 0) - time.time()) / 60))
+        today = _cairo_now().strftime("%Y-%m-%d")
+        reply = (
+            f"دردشة الفريق: {'شغالة' if _team_enabled(chat_id) else 'متوقفة'}\n"
+            f"الجلسة الجاية بعد حوالي {wait_min} دقيقة (بتتأجل لو انت بتكتب)\n"
+            f"رسائل النهارده: {IDLE_COUNT.get((chat_id, today), 0)}/{TEAM_CHAT_DAILY_CAP}\n"
+            "الأوامر: /teamchat on | off | now | status"
+        )
+    await send_telegram_text(token, chat_id, reply, reply_to_message_id=message_id)
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
     """Cache bot IDs via getMe, load sara_skill.md, and configure Telegram webhooks."""
-    global http_client, SARA_SKILL_TEXT, VOICE_LISTENER_AGENT
+    global http_client, SARA_SKILL_TEXT, VOICE_LISTENER_AGENT, team_chat_task
 
     http_client = httpx.AsyncClient(timeout=30.0)
     SARA_SKILL_TEXT = load_sara_skill()
@@ -1654,11 +2050,18 @@ async def on_startup() -> None:
 
     logger.info("Designated single voice listener agent: %s", VOICE_LISTENER_AGENT)
 
+    load_team_chat_state()
+    team_chat_task = asyncio.create_task(team_chat_scheduler())
+    logger.info("Team chat scheduler started for %d group(s).", len(TEAM_GROUPS))
+
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     """Close shared async HTTP client cleanly."""
-    global http_client
+    global http_client, team_chat_task
+    if team_chat_task is not None:
+        team_chat_task.cancel()
+        team_chat_task = None
     if http_client is not None:
         await http_client.aclose()
         http_client = None
@@ -1672,6 +2075,7 @@ async def health_check() -> dict[str, Any]:
         "active_agents": list(BOT_IDS.keys()),
         "voice_listener": VOICE_LISTENER_AGENT,
         "sara_skill_loaded": bool(SARA_SKILL_TEXT),
+        "team_chat_groups": len(TEAM_GROUPS),
         "dynamic_skills": {k: sorted(v) for k, v in SKILLS.items()},
     }
 
@@ -1771,6 +2175,8 @@ async def telegram_webhook(
     if chat_id is None or message_id is None:
         return {"ok": True}
 
+    note_group_activity(chat, from_human=True)
+
     user_name = (
         sender.get("first_name")
         or sender.get("username")
@@ -1846,6 +2252,18 @@ async def telegram_webhook(
     # ------------------------------------------------------------------
     text = (message.get("text") or "").strip()
     if not text:
+        return {"ok": True}
+
+    team_cmd = parse_team_chat_command(text)
+    if team_cmd is not None:
+        if agent_key == VOICE_LISTENER_AGENT:
+            background_tasks.add_task(
+                handle_team_chat_command,
+                chat_id,
+                message_id,
+                team_cmd,
+                chat.get("type") in ("group", "supergroup"),
+            )
         return {"ok": True}
 
     # Priority 1: Direct Reply to one of our 5 bots
