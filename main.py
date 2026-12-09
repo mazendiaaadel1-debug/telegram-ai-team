@@ -40,7 +40,13 @@ logger = logging.getLogger("multi-agent-telegram")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+# Tried in order when the primary model is overloaded (503) or rate-limited (429).
+GEMINI_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash").split(",")
+    if m.strip()
+]
 
 # Google OAuth 2.0 (Gmail, Calendar, Docs, Sheets)
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
@@ -1378,9 +1384,8 @@ def _transcribe_audio_sync(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
     if genai_client is None:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-    response = genai_client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[
+    response = _generate_with_fallback(
+        [
             types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
             (
                 "Transcribe this voice message accurately verbatim in its original language "
@@ -1388,8 +1393,45 @@ def _transcribe_audio_sync(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
                 "any introduction, explanation, or quotes."
             ),
         ],
+        None,
     )
     return (response.text or "").strip()
+
+
+def _generate_with_fallback(contents: Any, config: Any) -> Any:
+    """generate_content with retries on 503/429 and automatic fallback to backup models."""
+    import time
+
+    if genai_client is None:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
+    last_exc: Exception | None = None
+    for index, model in enumerate(models):
+        attempts = 3 if index == 0 else 2
+        for attempt in range(attempts):
+            try:
+                response = genai_client.models.generate_content(model=model, contents=contents, config=config)
+                if index > 0:
+                    logger.warning("Served by fallback model '%s'.", model)
+                return response
+            except Exception as exc:
+                last_exc = exc
+                code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                text = str(exc)
+                if code == 404 or "NOT_FOUND" in text:
+                    logger.warning("Model '%s' not available, trying next.", model)
+                    break  # model missing: move to the next one immediately
+                transient = code in (429, 500, 502, 503, 504) or any(
+                    k in text for k in ("UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded", "high demand")
+                )
+                if not transient:
+                    raise
+                logger.warning("Model '%s' busy (%s), attempt %d/%d.", model, code, attempt + 1, attempts)
+                if attempt < attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _generate_agent_reply_sync(
@@ -1409,11 +1451,7 @@ def _generate_agent_reply_sync(
         config_kwargs["tools"] = tools
 
     contents: Any = [prompt, *media_parts] if media_parts else prompt
-    response = genai_client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(**config_kwargs),
-    )
+    response = _generate_with_fallback(contents, types.GenerateContentConfig(**config_kwargs))
     return (response.text or "").strip()
 
 
